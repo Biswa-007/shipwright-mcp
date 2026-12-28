@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to **Shipwright MCP** are documented in this file.
+
+## [0.4.0] — 2026-12-28 (Operational Readiness, Integrations & Ecosystem)
+
+### Added
+- **GitHub Actions Intelligence** (`GitHubClient`, `GitHubActionsService`, 7 tools): `github_list_workflows` (via `gh api`, avoiding unsupported `gh workflow list --json`), `github_list_workflow_runs`, `github_get_workflow_run`, `github_get_workflow_jobs`, `github_get_job_logs` (128 KiB cap, redacted, clean `404`/`410` unavailable handling), `github_dispatch_workflow` (local YAML risk & input validation, policy-gated, approval-gated), and `github_cancel_workflow_run`.
+- **Notification Providers** (`src/providers/notification-providers.ts`): `WebhookNotificationProvider` (HTTPS-only, explicit `allowedDomains`, canonical HMAC-SHA256 signing & `timingSafeEqual` verifier), `DiscordNotificationProvider` (official host/path enforcement), `SlackNotificationProvider` (official `hooks.slack.com/services/` enforcement), and `CompositeNotificationProvider` (event filter, bounded LRU dedupe, transient-only retries, failure isolation). Wired into `ReleaseService` and `RollbackService` with SQLite delivery events.
+- **JSON Schema Generation & Check** (`scripts/generate-config-schema.mjs`, `docs/schemas/shipwright.config.schema.json`): Zod 4 native draft-2020-12 schema with `npm run schema:generate` and `npm run schema:check`.
+- **Consolidated Setup Diagnostics** (`DoctorService`, `shipwright_doctor`): checks Node version, config validity, project paths, CLI availability/auth, notification env presence (never values), SQLite state directory/integrity, and `dist/index.js` executable bit.
+- **Live Integration Validation Harness** (`scripts/live-integration-test.mjs`): `discover`, `read-only`, and `staging-mutate` modes with strict non-production config gates (`liveTests.allowLiveTests: true`) and truthful JSON reporting (`test:live:discover`, `test:live:readonly`, `test:live:staging`).
+- **Distribution & Security Hardening**:
+  - `build` sets `0o755` on `dist/index.js`; `engines.node >= 22.5.0`.
+  - Connect-time DNS-pinned `src/core/safe-http.ts` closing the `HealthClient` DNS-rebinding TOCTOU gap.
+  - Discord & Slack webhook URL redaction and `webhookUrl`/`signingSecret` object-key redaction.
+  - Extended reserved IPv4/IPv6 blocking (`::127.0.0.1`, `64:ff9b::`, `2002::`, `100::`, TEST-NETs).
+  - Strips `SHIPWRIGHT_WEBHOOK_*`, `SHIPWRIGHT_DISCORD_*`, `SHIPWRIGHT_SLACK_*`, and `*_SIGNING_SECRET` from child subprocess environments.
+  - Async correlation ID propagation (`runWithCorrelationId` / `getCurrentCorrelationId`).
+  - Git repository initialized on `main` with expanded `.gitignore` excluding local DBs, configs, and live reports.
+  - Added [docs/SECURITY_AUDIT_V0.4.md](docs/SECURITY_AUDIT_V0.4.md) and [docs/V0.4_RELEASE_READINESS.md](docs/V0.4_RELEASE_READINESS.md).
+
+## [0.3.0] — 2026-12-28 (Developer Operations Platform)
+
+### Added
+- **Release Policy Engine** (`PolicyService`, `policy_inspect`, `policy_evaluate`, `policy_explain`): declarative Zod-validated policies with `defaults -> global -> project` precedence and non-bypass enforcement wired directly into `GitService.push`, `DeploymentService.deploy`, `MigrationService.applyMigrations`, and `ReleaseService.planRelease`.
+- **Release Profiles** (`ProfileService`, `list_release_profiles`, `inspect_release_profile`, `ship_with_profile`): built-in (`quick_preview`, `staging_release`, `production_release`), global, and project override profiles delegating to the unified `ReleaseService` (never bypassing policy or approval).
+- **Post-Deployment Health Monitoring**: integrated `HealthService` checks into `ReleaseService` `verify_deployment` with persisted health history and honest `verificationHealthy: null` when no HTTP endpoint is configured.
+- **MCP Resources** (`src/server/register-resources.ts`): 6 read-only, redacted resources (`shipwright://projects` + templated `overview`, `status`, `releases`, `deployments`, `policies`).
+- **MCP Prompts** (`src/server/register-prompts.ts`): 4 reusable prompt templates (`prepare_release`, `diagnose_deployment_failure`, `prepare_rollback`, `review_release_risks`).
+- **Release Analytics** (`AnalyticsService`, `release_metrics`, `release_failure_analysis`, `release_trends`): computed strictly from persisted SQLite release records; returns `null` with `dataAvailable: false` when data is unavailable (never fabricated zeroes).
+- **Provider Adapter Architecture** (`src/providers/`): `SourceControlProvider` (GitHub), `DeploymentProvider` (Vercel), `DatabaseProvider` (Supabase), `HealthCheckProvider` (HTTP), and `NotificationProvider` (`NoopNotificationProvider` extension point), documented in [docs/PROVIDERS.md](docs/PROVIDERS.md).
+
+## [0.2.0] — 2026-12-28 (Developer Intelligence)
+
+### Added
+- **GitHub Intelligence** (`GitHubClient`, `GitHubService`, 6 tools): `github_inspect`, `github_list_pull_requests`, `github_get_pull_request`, `github_create_pull_request`, `github_pr_checks`, `github_compare_branches` (with local Git fallback when unauthenticated).
+- **Deployment Intelligence & SSRF-Safe Health Checks** (`HealthClient`, `HealthService`, `DeploymentIntelligenceService`, 5 tools): `vercel_list_deployments`, `vercel_get_deployment`, `deployment_compare`, `deployment_diagnose`, `deployment_health_check`, plus `url-validator.ts` SSRF protection (manual redirect checks, private/reserved/metadata IP blocking, allowed domain enforcement, byte-bounded response reading, bounded observation windows).
+- **Persistent Release History (SQLite)** (`node:sqlite` `DatabaseSync`, zero new dependencies): `ReleaseStore` with WAL mode, versioned transactional schema migrations, `0o700`/`0o600` permissions, secret redaction, output bounding, append-only `release_events`, `health_checks` table, and 4 tools (`release_history`, `release_details`, `release_compare`, `release_export`).
+- **Rollback Engine** (`RollbackService`, `rollback_plan`, `execute_rollback`): immutable Vercel rollback (`vercel rollback`), non-destructive `git revert`, Supabase reverse-migration detection (never auto-reverses arbitrary SQL), separate production DB approval phrase.
+- **Project & Monorepo Intelligence** (`MonorepoService`, 3 tools): `project_structure`, `project_changes`, `project_impact` with lockfile/monorepo/FastAPI/Docker detection, transitive dependency graph propagation, conservative unknown-impact reporting, and forbidden-dir/`.env*` exclusions.
+- **Extended Config Schema**: additive optional `github`, `healthChecks`, `monorepo`, `policies`, and `releaseProfiles` sections preserving full v0.1.0 compatibility.
+- **Correlation IDs**: `createCorrelationId` recorded on executed releases and events.
+
+### Verified at v0.2.0
+- `npm run typecheck`: passed (0 errors)
+- `npm run build`: passed
+- `npm test`: 14/14 test files, 102/102 tests passed (42 MCP tools live over STDIO)
+
+## [0.1.0] — 2026-12-28 (MVP)
+
+### Added
+- Multi-project Zod v4 config loader & registry, `SafeCommandRunner` (`spawn`, `shell: false`, allowlist, timeout, truncation, redaction), `path-validator`, `secret-redactor`, `ProjectLockManager`.
+- 22 core MCP tools across Project, Git, Quality Checks, Vercel, Supabase, and Release Engine (`ship_project` / `execute_ship_plan`).
+- 31/31 tests passing (including real temporary Git repo tests and STDIO MCP protocol test).

@@ -1,0 +1,1117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://shipwright-mcp.dev/schemas/shipwright.config.schema.json",
+  "title": "Shipwright MCP Configuration",
+  "description": "JSON Schema for Shipwright MCP configuration files defining registered repositories, quality checks, Git/GitHub/Vercel/Supabase integrations, policies, release profiles, and notifications.",
+  "type": "object",
+  "properties": {
+    "version": {
+      "type": "number",
+      "const": 1,
+      "description": "Configuration schema version (must be 1)."
+    },
+    "policies": {
+      "description": "Global default release and database policies.",
+      "type": "object",
+      "properties": {
+        "preview": {
+          "type": "object",
+          "properties": {
+            "requiredChecks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "allowDirtyWorkingTree": {
+              "type": "boolean"
+            },
+            "requireCleanWorkingTree": {
+              "type": "boolean"
+            },
+            "requirePullRequest": {
+              "type": "boolean"
+            },
+            "requirePassingCI": {
+              "type": "boolean"
+            },
+            "requireApproval": {
+              "type": "boolean"
+            },
+            "protectedBranchesOnly": {
+              "type": "boolean"
+            },
+            "requireHealthCheck": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "staging": {
+          "type": "object",
+          "properties": {
+            "requiredChecks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "allowDirtyWorkingTree": {
+              "type": "boolean"
+            },
+            "requireCleanWorkingTree": {
+              "type": "boolean"
+            },
+            "requirePullRequest": {
+              "type": "boolean"
+            },
+            "requirePassingCI": {
+              "type": "boolean"
+            },
+            "requireApproval": {
+              "type": "boolean"
+            },
+            "protectedBranchesOnly": {
+              "type": "boolean"
+            },
+            "requireHealthCheck": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "production": {
+          "type": "object",
+          "properties": {
+            "requiredChecks": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              }
+            },
+            "allowDirtyWorkingTree": {
+              "type": "boolean"
+            },
+            "requireCleanWorkingTree": {
+              "type": "boolean"
+            },
+            "requirePullRequest": {
+              "type": "boolean"
+            },
+            "requirePassingCI": {
+              "type": "boolean"
+            },
+            "requireApproval": {
+              "type": "boolean"
+            },
+            "protectedBranchesOnly": {
+              "type": "boolean"
+            },
+            "requireHealthCheck": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        "database": {
+          "type": "object",
+          "properties": {
+            "requireDryRun": {
+              "type": "boolean"
+            },
+            "blockDestructiveSql": {
+              "type": "boolean"
+            },
+            "requireProductionApproval": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "releaseProfiles": {
+      "description": "Global reusable release profile templates.",
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "description": {
+            "type": "string",
+            "maxLength": 256
+          },
+          "target": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "staging",
+              "production"
+            ]
+          },
+          "runChecks": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "deployVercel": {
+            "default": true,
+            "type": "boolean"
+          },
+          "applyMigrations": {
+            "default": false,
+            "type": "boolean"
+          },
+          "supabaseTarget": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "edgeFunctions": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            }
+          },
+          "runHealthChecks": {
+            "default": false,
+            "type": "boolean"
+          },
+          "requireApproval": {
+            "default": true,
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "target",
+          "runChecks",
+          "deployVercel",
+          "applyMigrations",
+          "edgeFunctions",
+          "runHealthChecks",
+          "requireApproval"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "notifications": {
+      "description": "Global notification provider definitions.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "providers": {
+          "default": [],
+          "maxItems": 20,
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "webhook",
+                  "discord",
+                  "slack"
+                ]
+              },
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "webhookUrlEnv": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]*$"
+              },
+              "urlEnv": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]*$"
+              },
+              "signingSecretEnv": {
+                "type": "string",
+                "pattern": "^[A-Z_][A-Z0-9_]*$"
+              },
+              "allowedDomains": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253,
+                  "pattern": "^(?:\\*\\.)?[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$"
+                }
+              },
+              "events": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "release_started",
+                    "release_planned",
+                    "release_succeeded",
+                    "release_failed",
+                    "deployment_unhealthy",
+                    "rollback_completed",
+                    "integration_failure",
+                    "rollback_executed",
+                    "health_check_failed"
+                  ]
+                }
+              },
+              "timeoutMs": {
+                "default": 10000,
+                "type": "integer",
+                "minimum": 500,
+                "maximum": 30000
+              },
+              "retries": {
+                "default": 1,
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3
+              }
+            },
+            "required": [
+              "id",
+              "type",
+              "enabled",
+              "allowedDomains",
+              "timeoutMs",
+              "retries"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "enabled",
+        "providers"
+      ],
+      "additionalProperties": false
+    },
+    "projects": {
+      "minItems": 0,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "git": {
+            "default": {
+              "remote": "origin",
+              "productionBranch": "main",
+              "protectedBranches": [
+                "main"
+              ],
+              "allowProtectedPush": false
+            },
+            "type": "object",
+            "properties": {
+              "remote": {
+                "default": "origin",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              },
+              "productionBranch": {
+                "default": "main",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              },
+              "protectedBranches": {
+                "default": [
+                  "main"
+                ],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128,
+                  "pattern": "^[a-zA-Z0-9._/@-]+$"
+                }
+              },
+              "allowProtectedPush": {
+                "default": false,
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "remote",
+              "productionBranch",
+              "protectedBranches",
+              "allowProtectedPush"
+            ],
+            "additionalProperties": false
+          },
+          "github": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "default": true,
+                "type": "boolean"
+              },
+              "owner": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9-]*$"
+              },
+              "repo": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120,
+                "pattern": "^[a-zA-Z0-9._-]+$"
+              },
+              "defaultBaseBranch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              }
+            },
+            "required": [
+              "enabled"
+            ],
+            "additionalProperties": false
+          },
+          "checks": {
+            "default": [],
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+                },
+                "executable": {
+                  "type": "string",
+                  "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+                },
+                "args": {
+                  "default": [],
+                  "maxItems": 64,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 512
+                  }
+                },
+                "required": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "timeoutMs": {
+                  "default": 120000,
+                  "type": "integer",
+                  "minimum": 1000,
+                  "maximum": 900000
+                },
+                "cwd": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id",
+                "executable",
+                "args",
+                "required",
+                "timeoutMs"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "vercel": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "mode": {
+                "default": "git",
+                "type": "string",
+                "enum": [
+                  "git",
+                  "cli"
+                ]
+              },
+              "productionBranch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              },
+              "projectName": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "orgId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "projectId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "scope": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "initialDeployCompleted": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "enabled",
+              "mode"
+            ],
+            "additionalProperties": false
+          },
+          "supabase": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "workdir": {
+                "default": "supabase",
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "targets": {
+                "default": {},
+                "type": "object",
+                "propertyNames": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "additionalProperties": {
+                  "type": "object",
+                  "properties": {
+                    "projectRef": {
+                      "type": "string",
+                      "pattern": "^[a-z0-9]{10,40}$",
+                      "description": "Supabase project reference ID (10-40 lowercase alphanumeric chars)."
+                    },
+                    "environment": {
+                      "type": "string",
+                      "enum": [
+                        "staging",
+                        "production",
+                        "preview",
+                        "development"
+                      ]
+                    },
+                    "allowDestructiveMigrations": {
+                      "default": false,
+                      "type": "boolean"
+                    },
+                    "allowLiveTests": {
+                      "description": "Explicit opt-in marking this non-production target eligible for live staging smoke tests.",
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "projectRef",
+                    "allowDestructiveMigrations"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "enabled",
+              "workdir",
+              "targets"
+            ],
+            "additionalProperties": false
+          },
+          "healthChecks": {
+            "type": "object",
+            "properties": {
+              "allowedDomains": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 253,
+                  "pattern": "^(?:\\*\\.)?[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$"
+                }
+              },
+              "allowPrivateNetwork": {
+                "default": false,
+                "type": "boolean"
+              },
+              "endpoints": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "default": "default",
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+                    },
+                    "url": {
+                      "type": "string",
+                      "maxLength": 512,
+                      "format": "uri"
+                    },
+                    "method": {
+                      "default": "GET",
+                      "type": "string",
+                      "enum": [
+                        "GET",
+                        "HEAD"
+                      ]
+                    },
+                    "expectedStatus": {
+                      "default": 200,
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 599
+                    },
+                    "expectedBodyContains": {
+                      "type": "string",
+                      "maxLength": 256
+                    },
+                    "timeoutMs": {
+                      "default": 10000,
+                      "type": "integer",
+                      "minimum": 500,
+                      "maximum": 30000
+                    },
+                    "retries": {
+                      "default": 2,
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 5
+                    },
+                    "retryDelayMs": {
+                      "default": 1000,
+                      "type": "integer",
+                      "minimum": 100,
+                      "maximum": 15000
+                    },
+                    "observationWindowMs": {
+                      "default": 0,
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 120000
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "url",
+                    "method",
+                    "expectedStatus",
+                    "timeoutMs",
+                    "retries",
+                    "retryDelayMs",
+                    "observationWindowMs"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "maxResponseBytes": {
+                "default": 65536,
+                "type": "integer",
+                "minimum": 1024,
+                "maximum": 262144
+              }
+            },
+            "required": [
+              "allowedDomains",
+              "allowPrivateNetwork",
+              "endpoints",
+              "maxResponseBytes"
+            ],
+            "additionalProperties": false
+          },
+          "monorepo": {
+            "type": "object",
+            "properties": {
+              "appRoots": {
+                "default": [
+                  "apps"
+                ],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "packageRoots": {
+                "default": [
+                  "packages"
+                ],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 128
+                }
+              },
+              "workspaces": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 120
+                    },
+                    "path": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256
+                    },
+                    "kind": {
+                      "default": "package",
+                      "type": "string",
+                      "enum": [
+                        "app",
+                        "package",
+                        "service"
+                      ]
+                    },
+                    "buildCommand": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "testCommand": {
+                      "type": "string",
+                      "maxLength": 128
+                    },
+                    "deploymentTarget": {
+                      "type": "string",
+                      "maxLength": 64
+                    },
+                    "dependsOn": {
+                      "default": [],
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120
+                      }
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "path",
+                    "kind",
+                    "dependsOn"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "sharedPaths": {
+                "default": [],
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256
+                }
+              }
+            },
+            "required": [
+              "appRoots",
+              "packageRoots",
+              "workspaces",
+              "sharedPaths"
+            ],
+            "additionalProperties": false
+          },
+          "policies": {
+            "type": "object",
+            "properties": {
+              "preview": {
+                "type": "object",
+                "properties": {
+                  "requiredChecks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "allowDirtyWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requireCleanWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requirePullRequest": {
+                    "type": "boolean"
+                  },
+                  "requirePassingCI": {
+                    "type": "boolean"
+                  },
+                  "requireApproval": {
+                    "type": "boolean"
+                  },
+                  "protectedBranchesOnly": {
+                    "type": "boolean"
+                  },
+                  "requireHealthCheck": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "staging": {
+                "type": "object",
+                "properties": {
+                  "requiredChecks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "allowDirtyWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requireCleanWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requirePullRequest": {
+                    "type": "boolean"
+                  },
+                  "requirePassingCI": {
+                    "type": "boolean"
+                  },
+                  "requireApproval": {
+                    "type": "boolean"
+                  },
+                  "protectedBranchesOnly": {
+                    "type": "boolean"
+                  },
+                  "requireHealthCheck": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "production": {
+                "type": "object",
+                "properties": {
+                  "requiredChecks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 64
+                    }
+                  },
+                  "allowDirtyWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requireCleanWorkingTree": {
+                    "type": "boolean"
+                  },
+                  "requirePullRequest": {
+                    "type": "boolean"
+                  },
+                  "requirePassingCI": {
+                    "type": "boolean"
+                  },
+                  "requireApproval": {
+                    "type": "boolean"
+                  },
+                  "protectedBranchesOnly": {
+                    "type": "boolean"
+                  },
+                  "requireHealthCheck": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "database": {
+                "type": "object",
+                "properties": {
+                  "requireDryRun": {
+                    "type": "boolean"
+                  },
+                  "blockDestructiveSql": {
+                    "type": "boolean"
+                  },
+                  "requireProductionApproval": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          },
+          "releaseProfiles": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,62}$"
+            },
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "description": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "target": {
+                  "type": "string",
+                  "enum": [
+                    "preview",
+                    "staging",
+                    "production"
+                  ]
+                },
+                "runChecks": {
+                  "default": [],
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  }
+                },
+                "deployVercel": {
+                  "default": true,
+                  "type": "boolean"
+                },
+                "applyMigrations": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "supabaseTarget": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                },
+                "edgeFunctions": {
+                  "default": [],
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  }
+                },
+                "runHealthChecks": {
+                  "default": false,
+                  "type": "boolean"
+                },
+                "requireApproval": {
+                  "default": true,
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "target",
+                "runChecks",
+                "deployVercel",
+                "applyMigrations",
+                "edgeFunctions",
+                "runHealthChecks",
+                "requireApproval"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "notifications": {
+            "type": "object",
+            "properties": {
+              "enabled": {
+                "default": false,
+                "type": "boolean"
+              },
+              "providers": {
+                "default": [],
+                "maxItems": 20,
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$"
+                    },
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "webhook",
+                        "discord",
+                        "slack"
+                      ]
+                    },
+                    "enabled": {
+                      "default": true,
+                      "type": "boolean"
+                    },
+                    "webhookUrlEnv": {
+                      "type": "string",
+                      "pattern": "^[A-Z_][A-Z0-9_]*$"
+                    },
+                    "urlEnv": {
+                      "type": "string",
+                      "pattern": "^[A-Z_][A-Z0-9_]*$"
+                    },
+                    "signingSecretEnv": {
+                      "type": "string",
+                      "pattern": "^[A-Z_][A-Z0-9_]*$"
+                    },
+                    "allowedDomains": {
+                      "default": [],
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 253,
+                        "pattern": "^(?:\\*\\.)?[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$"
+                      }
+                    },
+                    "events": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "enum": [
+                          "release_started",
+                          "release_planned",
+                          "release_succeeded",
+                          "release_failed",
+                          "deployment_unhealthy",
+                          "rollback_completed",
+                          "integration_failure",
+                          "rollback_executed",
+                          "health_check_failed"
+                        ]
+                      }
+                    },
+                    "timeoutMs": {
+                      "default": 10000,
+                      "type": "integer",
+                      "minimum": 500,
+                      "maximum": 30000
+                    },
+                    "retries": {
+                      "default": 1,
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 3
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "type",
+                    "enabled",
+                    "allowedDomains",
+                    "timeoutMs",
+                    "retries"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "enabled",
+              "providers"
+            ],
+            "additionalProperties": false
+          },
+          "liveTests": {
+            "type": "object",
+            "properties": {
+              "allowLiveTests": {
+                "default": false,
+                "type": "boolean"
+              },
+              "nonProductionTarget": {
+                "type": "string",
+                "enum": [
+                  "preview",
+                  "staging",
+                  "development"
+                ]
+              }
+            },
+            "required": [
+              "allowLiveTests"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "path",
+          "git",
+          "checks"
+        ],
+        "additionalProperties": false
+      },
+      "description": "Registered repositories managed by Shipwright."
+    }
+  },
+  "required": [
+    "version",
+    "projects"
+  ],
+  "additionalProperties": false
+}

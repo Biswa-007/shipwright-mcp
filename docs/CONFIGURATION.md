@@ -1,0 +1,47 @@
+# Shipwright Configuration Reference (`v0.3.0`)
+
+Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLite state directory. All v0.1.0 configs remain fully compatible — every v0.2.0 and v0.3.0 section is optional.
+
+## Locations & Environment Variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SHIPWRIGHT_CONFIG` | `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` | Global JSON config path override |
+| `SHIPWRIGHT_STATE_DIR` | `$XDG_STATE_HOME/shipwright` -> `~/.local/state/shipwright` | Directory storing `shipwright.db` |
+| `SHIPWRIGHT_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` (stderr only) |
+| `VERCEL_TOKEN` | CLI login | Optional Vercel authentication |
+| `SUPABASE_ACCESS_TOKEN` | CLI login | Optional Supabase authentication |
+
+## Top-level Schema (`version: 1`)
+
+- `version`: literal `1`
+- `policies` (optional): global default `preview` / `staging` / `production` / `database` policies
+- `releaseProfiles` (optional): global reusable release profile templates
+- `projects`: array of registered projects (unique `id`, absolute `path`)
+
+## Project Sections
+
+### Core (v0.1.0)
+- `git`: `remote`, `productionBranch`, `protectedBranches`, `allowProtectedPush`
+- `checks[]`: `id`, `executable`, `args`, `required`, `timeoutMs`, optional relative `cwd`
+- `vercel`: `enabled`, `mode` (`git` | `cli`), `productionBranch`, `projectName`, `orgId`, `projectId`, `scope`, `initialDeployCompleted`
+- `supabase`: `enabled`, `workdir`, `targets.<name>` (`projectRef`, `environment`, `allowDestructiveMigrations`)
+
+### v0.2.0 / v0.3.0 Extensions (all optional)
+- `github`: `enabled`, `owner`, `repo`, `defaultBaseBranch`
+- `healthChecks`:
+  - `allowedDomains`: exact or `*.` wildcard hostnames permitted for health checks
+  - `allowPrivateNetwork` (default `false`): keep `false` outside isolated local tests
+  - `maxResponseBytes` (default `65536`)
+  - `endpoints[]`: `id`, `url`, `method` (`GET` | `HEAD`), `expectedStatus`, `expectedBodyContains`, `timeoutMs`, `retries`, `retryDelayMs`, `observationWindowMs`
+- `monorepo`:
+  - `appRoots` (default `["apps"]`), `packageRoots` (default `["packages"]`)
+  - `sharedPaths`: repo-relative paths triggering global impact across all workspaces
+  - `workspaces[]`: `name`, relative `path`, `kind` (`app` | `package` | `service`), `buildCommand`, `testCommand`, `deploymentTarget`, `dependsOn`
+- `policies` (overrides global policies, which override built-in defaults):
+  - `preview` / `staging` / `production`: `requiredChecks`, `allowDirtyWorkingTree`, `requireCleanWorkingTree`, `requirePullRequest`, `requirePassingCI`, `requireApproval`, `protectedBranchesOnly`, `requireHealthCheck`
+  - `database`: `requireDryRun`, `blockDestructiveSql`, `requireProductionApproval`
+- `releaseProfiles.<name>` (overrides global profiles, which override built-ins `quick_preview`, `staging_release`, `production_release`):
+  - `description`, `target` (`preview` | `staging` | `production`), `runChecks`, `deployVercel`, `applyMigrations`, `supabaseTarget`, `edgeFunctions`, `runHealthChecks`, `requireApproval`
+
+See [examples/shipwright.config.example.json](../examples/shipwright.config.example.json) for a starter config.

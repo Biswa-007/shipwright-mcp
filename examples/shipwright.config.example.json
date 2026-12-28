@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "projects": [
+    {
+      "id": "example-web",
+      "name": "Example Web App",
+      "path": "/absolute/path/to/example-web",
+      "git": {
+        "remote": "origin",
+        "productionBranch": "main",
+        "protectedBranches": ["main", "production"],
+        "allowProtectedPush": false
+      },
+      "checks": [
+        {
+          "id": "typecheck",
+          "executable": "npm",
+          "args": ["run", "typecheck"],
+          "required": true,
+          "timeoutMs": 120000
+        },
+        {
+          "id": "lint",
+          "executable": "npm",
+          "args": ["run", "lint"],
+          "required": false,
+          "timeoutMs": 120000
+        },
+        {
+          "id": "build",
+          "executable": "npm",
+          "args": ["run", "build"],
+          "required": true,
+          "timeoutMs": 180000
+        }
+      ],
+      "vercel": {
+        "enabled": true,
+        "mode": "git",
+        "productionBranch": "main",
+        "initialDeployCompleted": true
+      },
+      "supabase": {
+        "enabled": true,
+        "workdir": "supabase",
+        "targets": {
+          "staging": {
+            "projectRef": "abcdefghijklmnop1234",
+            "environment": "staging",
+            "allowDestructiveMigrations": false
+          },
+          "production": {
+            "projectRef": "qrstuvwxyzabcdef5678",
+            "environment": "production",
+            "allowDestructiveMigrations": false
+          }
+        }
+      }
+    }
+  ]
+}

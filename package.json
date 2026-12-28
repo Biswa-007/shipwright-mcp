@@ -1,0 +1,56 @@
+{
+  "name": "shipwright-mcp",
+  "version": "0.4.0",
+  "description": "Project-aware MCP server for orchestrating Git operations, GitHub Actions, quality checks, Vercel deployments, Supabase releases, health monitoring, and rollbacks.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "devops",
+    "git",
+    "github-actions",
+    "vercel",
+    "supabase",
+    "release-orchestration"
+  ],
+  "bin": {
+    "shipwright-mcp": "./dist/index.js"
+  },
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "docs",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(f=>f.chmodSync('dist/index.js',0o755))\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "schema:generate": "node scripts/generate-config-schema.mjs",
+    "schema:check": "node scripts/generate-config-schema.mjs --check",
+    "test:live:discover": "node scripts/live-integration-test.mjs",
+    "test:live:readonly": "node scripts/live-integration-test.mjs --mode=read-only",
+    "test:live:staging": "node scripts/live-integration-test.mjs --mode=staging-mutate",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@types/node": "24.19.5",
+    "typescript": "5.9.3",
+    "vitest": "5.1.2"
+  }
+}

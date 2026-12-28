@@ -1,0 +1,989 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import type { ProjectRegistry } from '../config/project-registry.js';
+import { ErrorCodes, ShipwrightError, toShipwrightError } from '../core/errors.js';
+import { resolveExistingDirectory } from '../core/path-validator.js';
+import type { ProjectLockManager } from '../core/process-lock.js';
+import { createCorrelationId, getCurrentCorrelationId, type ReleaseTarget } from '../core/types.js';
+import type { NotificationEvent, NotificationProvider } from '../providers/types.js';
+import { GitClient } from '../integrations/git/git-client.js';
+import { SupabaseClient } from '../integrations/supabase/supabase-client.js';
+import type { SupabaseMigrationPlan } from '../integrations/supabase/supabase-types.js';
+import type { VercelProjectInspection } from '../integrations/vercel/vercel-types.js';
+import type {
+  PersistedReleaseRecord,
+  PersistedReleaseStatus,
+  ReleaseEventRecord,
+  ReleaseStepRecord
+} from '../storage/release-store-types.js';
+import type { ChecksService, RunChecksSummary } from './checks-service.js';
+import {
+  DeploymentService,
+  buildVercelProductionApprovalPhrase
+} from './deployment-service.js';
+import { GitService, isProtectedBranch } from './git-service.js';
+import type { HealthService } from './health-service.js';
+import {
+  MigrationService,
+  buildFunctionDeployApprovalPhrase,
+  buildMigrationApprovalPhrase
+} from './migration-service.js';
+import type { PolicyService } from './policy-service.js';
+
+export interface ReleaseHistoryWriter {
+  createRelease(record: PersistedReleaseRecord): void;
+  updateRelease(
+    releaseId: string,
+    patch: Partial<
+      Pick<
+        PersistedReleaseRecord,
+        | 'status'
+        | 'finishedAt'
+        | 'durationMs'
+        | 'deploymentId'
+        | 'deploymentUrl'
+        | 'deploymentState'
+        | 'appliedMigrations'
+        | 'errorCode'
+        | 'errorMessage'
+        | 'failureCategory'
+        | 'failureIntegration'
+        | 'verificationHealthy'
+        | 'verificationSummary'
+      >
+    >
+  ): void;
+  addStep(step: ReleaseStepRecord): void;
+  appendEvent(event: ReleaseEventRecord): void;
+}
+
+export type ReleaseOperation =
+  | 'run_checks'
+  | 'git_push'
+  | 'vercel_deploy'
+  | 'supabase_migrations'
+  | 'supabase_functions'
+  | 'verify_deployment';
+
+export interface RepositorySnapshot {
+  headOid: string | null;
+  branch: string | null;
+  detached: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  stagedPaths: string[];
+  unstagedPaths: string[];
+  untrackedPaths: string[];
+  conflicts: string[];
+  migrationsHash: string;
+}
+
+export interface ReleasePlan {
+  planId: string;
+  projectId: string;
+  target: ReleaseTarget;
+  status: 'awaiting_approval' | 'blocked';
+  createdAt: string;
+  expiresAt: string;
+  approvalPhrase: string;
+  requiresApproval: boolean;
+  allowedOperations: ReleaseOperation[];
+  deploymentStrategy: 'git_auto_deploy' | 'cli_deploy' | 'none';
+  supabaseTarget: string | null;
+  requestedFunctions: string[];
+  snapshot: RepositorySnapshot;
+  steps: string[];
+  warnings: string[];
+  blockers: string[];
+  checksSummary: RunChecksSummary | null;
+  vercelInspection: VercelProjectInspection | null;
+  migrationPlan: SupabaseMigrationPlan | null;
+}
+
+export interface ExecutedStepRecord {
+  operation: ReleaseOperation;
+  status: 'succeeded' | 'failed' | 'skipped';
+  durationMs: number;
+  summary: string;
+  details?: Record<string, unknown>;
+}
+
+export interface ReleaseExecutionReport {
+  planId: string;
+  projectId: string;
+  target: ReleaseTarget;
+  status: 'succeeded' | 'partial_failure' | 'failed';
+  startedAt: string;
+  completedAt: string;
+  durationMs: number;
+  executedSteps: ExecutedStepRecord[];
+  deployment?: {
+    id: string;
+    url: string | null;
+    state: string;
+  };
+  warnings: string[];
+  error?: {
+    code: string;
+    message: string;
+    failedOperation: ReleaseOperation;
+  };
+}
+
+interface StoredPlan {
+  plan: ReleasePlan;
+  executed: boolean;
+}
+
+const DEFAULT_PLAN_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export class ReleaseService {
+  private readonly registry: ProjectRegistry;
+  private readonly git: GitClient;
+  private readonly gitService: GitService;
+  private readonly checksService: ChecksService;
+  private readonly deploymentService: DeploymentService;
+  private readonly migrationService: MigrationService;
+  private readonly supabase: SupabaseClient;
+  private readonly locks: ProjectLockManager;
+  private readonly store: ReleaseHistoryWriter | undefined;
+  private readonly policyService: PolicyService | undefined;
+  private readonly healthService: HealthService | undefined;
+  private readonly notifications: NotificationProvider | undefined;
+  private readonly planTtlMs: number;
+  private readonly plans = new Map<string, StoredPlan>();
+
+  constructor(deps: {
+    registry: ProjectRegistry;
+    git: GitClient;
+    gitService: GitService;
+    checksService: ChecksService;
+    deploymentService: DeploymentService;
+    migrationService: MigrationService;
+    supabase: SupabaseClient;
+    locks: ProjectLockManager;
+    store?: ReleaseHistoryWriter | undefined;
+    policyService?: PolicyService | undefined;
+    healthService?: HealthService | undefined;
+    notifications?: NotificationProvider | undefined;
+    planTtlMs?: number;
+  }) {
+    this.registry = deps.registry;
+    this.git = deps.git;
+    this.gitService = deps.gitService;
+    this.checksService = deps.checksService;
+    this.deploymentService = deps.deploymentService;
+    this.migrationService = deps.migrationService;
+    this.supabase = deps.supabase;
+    this.locks = deps.locks;
+    this.store = deps.store;
+    this.policyService = deps.policyService;
+    this.healthService = deps.healthService;
+    this.notifications = deps.notifications;
+    this.planTtlMs = deps.planTtlMs ?? DEFAULT_PLAN_TTL_MS;
+  }
+
+  private async emitNotification(releaseId: string, event: NotificationEvent): Promise<void> {
+    if (!this.notifications || this.notifications.id === 'noop') {
+      return;
+    }
+    try {
+      const delivery = await this.notifications.notify(event);
+      if (this.store) {
+        this.store.appendEvent({
+          releaseId,
+          eventType: delivery.delivered ? 'notification_delivered' : 'notification_failed',
+          severity: delivery.delivered ? 'info' : 'warn',
+          message: delivery.delivered
+            ? `Notification "${event.type}" delivered (${delivery.providerId ?? this.notifications.id}).`
+            : `Notification "${event.type}" not delivered: ${delivery.error ?? delivery.note ?? 'unknown'}.`,
+          metadataJson: JSON.stringify({
+            correlationId: event.correlationId,
+            eventId: delivery.eventId ?? event.eventId,
+            providerId: delivery.providerId ?? this.notifications.id,
+            statusCode: delivery.statusCode ?? null,
+            duplicate: delivery.duplicate ?? false
+          }),
+          createdAt: new Date().toISOString()
+        });
+      }
+    } catch (error) {
+      if (this.store) {
+        this.store.appendEvent({
+          releaseId,
+          eventType: 'notification_failed',
+          severity: 'warn',
+          message: `Notification "${event.type}" threw unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
+          metadataJson: JSON.stringify({ correlationId: event.correlationId }),
+          createdAt: new Date().toISOString()
+        });
+      }
+    }
+  }
+
+  private async captureSnapshot(projectId: string): Promise<RepositorySnapshot> {
+    const project = this.registry.get(projectId);
+    const root = await resolveExistingDirectory(project.path, `Project "${projectId}" path`);
+    const status = await this.git.getStatus(root);
+
+    const hash = crypto.createHash('sha256');
+    if (project.supabase?.enabled) {
+      const files = await this.supabase.listLocalMigrationFiles(root, project.supabase.workdir ?? 'supabase');
+      for (const file of files) {
+        hash.update(file.filename);
+        hash.update('\0');
+        try {
+          const content = await fs.readFile(file.absolutePath, 'utf8');
+          hash.update(content);
+        } catch {
+          hash.update('<unreadable>');
+        }
+        hash.update('\0');
+      }
+    }
+
+    return {
+      headOid: status.headOid,
+      branch: status.branch,
+      detached: status.detached,
+      upstream: status.upstream,
+      ahead: status.ahead,
+      behind: status.behind,
+      stagedPaths: status.staged.map((f) => f.path).sort(),
+      unstagedPaths: status.unstaged.map((f) => f.path).sort(),
+      untrackedPaths: [...status.untracked].sort(),
+      conflicts: [...status.conflicts].sort(),
+      migrationsHash: hash.digest('hex')
+    };
+  }
+
+  private compareSnapshots(planned: RepositorySnapshot, current: RepositorySnapshot): string[] {
+    const diffs: string[] = [];
+    if (planned.headOid !== current.headOid) {
+      diffs.push(`HEAD commit changed (${planned.headOid ?? 'none'} -> ${current.headOid ?? 'none'})`);
+    }
+    if (planned.branch !== current.branch) {
+      diffs.push(`Branch changed (${planned.branch ?? 'detached'} -> ${current.branch ?? 'detached'})`);
+    }
+    if (JSON.stringify(planned.stagedPaths) !== JSON.stringify(current.stagedPaths)) {
+      diffs.push('Staged files changed since planning');
+    }
+    if (JSON.stringify(planned.unstagedPaths) !== JSON.stringify(current.unstagedPaths)) {
+      diffs.push('Unstaged files changed since planning');
+    }
+    if (JSON.stringify(planned.untrackedPaths) !== JSON.stringify(current.untrackedPaths)) {
+      diffs.push('Untracked files changed since planning');
+    }
+    if (planned.migrationsHash !== current.migrationsHash) {
+      diffs.push('Supabase migration files changed since planning');
+    }
+    return diffs;
+  }
+
+  /**
+   * Generates a read-only release plan (ship_project). Never modifies files, commits, pushes, or deploys.
+   */
+  public async planRelease(input: {
+    projectId: string;
+    target: ReleaseTarget;
+    includeSupabase?: boolean | undefined;
+    supabaseTarget?: string | undefined;
+    requestedOperations?: readonly ReleaseOperation[] | undefined;
+    edgeFunctions?: readonly string[] | undefined;
+    runChecks?: boolean | undefined;
+  }): Promise<ReleasePlan> {
+    const project = this.registry.get(input.projectId);
+    const root = await resolveExistingDirectory(project.path, `Project "${input.projectId}" path`);
+    const snapshot = await this.captureSnapshot(input.projectId);
+
+    const warnings: string[] = [];
+    const blockers: string[] = [];
+    const steps: string[] = [];
+    const allowedOperations: ReleaseOperation[] = [];
+
+    const requestedSet = input.requestedOperations && input.requestedOperations.length > 0
+      ? new Set(input.requestedOperations)
+      : null;
+    const wants = (op: ReleaseOperation): boolean => (requestedSet ? requestedSet.has(op) : true);
+
+    // 1. Inspect Git state
+    if (snapshot.detached || !snapshot.branch) {
+      blockers.push('Repository is in a detached HEAD state.');
+    }
+    if (snapshot.conflicts.length > 0) {
+      blockers.push(`Repository has ${snapshot.conflicts.length} unresolved merge conflict(s).`);
+    }
+    if (snapshot.stagedPaths.length > 0 || snapshot.unstagedPaths.length > 0 || snapshot.untrackedPaths.length > 0) {
+      warnings.push(
+        `Working tree has uncommitted changes (staged: ${snapshot.stagedPaths.length}, unstaged: ${snapshot.unstagedPaths.length}, untracked: ${snapshot.untrackedPaths.length}). Shipwright will not commit automatically.`
+      );
+    }
+
+    // Attempt read-only remote comparison without modifying local branches
+    try {
+      await this.git.fetch(root, project.git.remote, { prune: true });
+      if (snapshot.branch) {
+        const counts = await this.git.getRevCountAheadBehind(root, project.git.remote, snapshot.branch);
+        if (counts.behind > 0 && counts.ahead > 0) {
+          blockers.push(
+            `Branch "${snapshot.branch}" has diverged from "${project.git.remote}/${snapshot.branch}" (ahead ${counts.ahead}, behind ${counts.behind}).`
+          );
+        } else if (counts.behind > 0) {
+          blockers.push(
+            `Branch "${snapshot.branch}" is behind "${project.git.remote}/${snapshot.branch}" by ${counts.behind} commit(s). Pull fast-forward before releasing.`
+          );
+        }
+      }
+    } catch (error) {
+      warnings.push(
+        `Could not fetch remote "${project.git.remote}" to check synchronization: ${error instanceof Error ? error.message : String(error)}`
+      );
+    }
+
+    // 2. Run configured validation checks (read-only verification)
+    let checksSummary: RunChecksSummary | null = null;
+    const shouldRunChecks = input.runChecks !== false && project.checks.length > 0 && wants('run_checks');
+    if (shouldRunChecks) {
+      checksSummary = await this.checksService.runChecks(input.projectId);
+      allowedOperations.push('run_checks');
+      steps.push('Verify configured validation checks pass');
+      if (!checksSummary.passed) {
+        blockers.push(
+          `Required quality check(s) failed: ${checksSummary.requiredFailed.join(', ')}.`
+        );
+      }
+      if (checksSummary.optionalFailed.length > 0) {
+        warnings.push(
+          `Optional check(s) failed: ${checksSummary.optionalFailed.join(', ')}.`
+        );
+      }
+    } else if (project.checks.length === 0) {
+      warnings.push('No quality checks are configured for this project.');
+    }
+
+    // 3. Git push strategy
+    if (wants('git_push') && snapshot.branch) {
+      const protectedBranch = isProtectedBranch(snapshot.branch, project.git);
+      if (protectedBranch && !project.git.allowProtectedPush) {
+        warnings.push(
+          `Current branch "${snapshot.branch}" is protected and allowProtectedPush is false. Automatic push is excluded from execution.`
+        );
+      } else {
+        allowedOperations.push('git_push');
+        if (protectedBranch) {
+          warnings.push(`Executing git_push will push to protected branch "${snapshot.branch}".`);
+        }
+        steps.push(`Push branch "${snapshot.branch}" to remote "${project.git.remote}"`);
+      }
+    }
+
+    // 4. Vercel inspection & deployment strategy
+    let vercelInspection: VercelProjectInspection | null = null;
+    let deploymentStrategy: ReleasePlan['deploymentStrategy'] = 'none';
+
+    if (project.vercel?.enabled) {
+      vercelInspection = await this.deploymentService.inspect(input.projectId);
+      warnings.push(...vercelInspection.warnings);
+
+      const prodBranch = project.vercel.productionBranch ?? project.git.productionBranch;
+      if (input.target === 'preview' && snapshot.branch === prodBranch && project.vercel.mode === 'git') {
+        blockers.push(
+          `Cannot execute a preview release from production branch "${snapshot.branch}" in Git-integrated Vercel mode.`
+        );
+      }
+
+      if (input.target === 'preview' && project.vercel.mode === 'cli' && vercelInspection.isFirstDeploymentRisk) {
+        blockers.push(
+          'First Vercel deployment risk detected: refusing preview deploy until an initial deployment exists.'
+        );
+      }
+
+      if (project.vercel.mode === 'git') {
+        deploymentStrategy = 'git_auto_deploy';
+        if (wants('verify_deployment')) {
+          allowedOperations.push('verify_deployment');
+          steps.push(`Monitor Git-integrated Vercel ${input.target} deployment (avoiding duplicate CLI deploy)`);
+        }
+      } else if (wants('vercel_deploy')) {
+        deploymentStrategy = 'cli_deploy';
+        allowedOperations.push('vercel_deploy');
+        steps.push(`Execute Vercel CLI ${input.target} deployment`);
+        if (wants('verify_deployment')) {
+          allowedOperations.push('verify_deployment');
+          steps.push('Verify Vercel deployment status');
+        }
+      }
+    }
+
+    // 5. Supabase inspection & migration planning (opt-in!)
+    let migrationPlan: SupabaseMigrationPlan | null = null;
+    let resolvedSupabaseTarget: string | null = null;
+    const requestedFunctions = input.edgeFunctions ? [...input.edgeFunctions] : [];
+
+    if (input.includeSupabase && project.supabase?.enabled) {
+      resolvedSupabaseTarget = input.supabaseTarget ?? (input.target === 'production' ? 'production' : 'staging');
+      if (!project.supabase.targets[resolvedSupabaseTarget]) {
+        blockers.push(
+          `Supabase target "${resolvedSupabaseTarget}" is not configured for project "${input.projectId}".`
+        );
+      } else {
+        migrationPlan = await this.migrationService.planMigrations(input.projectId, resolvedSupabaseTarget);
+        warnings.push(...migrationPlan.warnings);
+
+        if (wants('supabase_migrations') && requestedSet?.has('supabase_migrations')) {
+          allowedOperations.push('supabase_migrations');
+          steps.push(
+            `Apply ${migrationPlan.pendingMigrations.length} pending Supabase migration(s) to target "${resolvedSupabaseTarget}" (${migrationPlan.projectRef})`
+          );
+          if (migrationPlan.hasDestructiveStatements) {
+            blockers.push(
+              `Pending migrations for "${resolvedSupabaseTarget}" contain destructive SQL statements.`
+            );
+          }
+          if (!migrationPlan.dryRunSucceeded) {
+            blockers.push(`Supabase dry-run failed for target "${resolvedSupabaseTarget}".`);
+          }
+        } else {
+          steps.push(`Inspect Supabase migration status for "${resolvedSupabaseTarget}" (apply excluded by default)`);
+        }
+
+        if (requestedFunctions.length > 0 && wants('supabase_functions')) {
+          allowedOperations.push('supabase_functions');
+          steps.push(
+            `Deploy Edge Function(s) [${requestedFunctions.join(', ')}] to "${resolvedSupabaseTarget}" (${migrationPlan.projectRef})`
+          );
+        }
+      }
+    } else if (input.includeSupabase && !project.supabase?.enabled) {
+      warnings.push('include_supabase was requested, but Supabase is not enabled for this project.');
+    }
+
+    if (this.policyService) {
+      const policyEval = this.policyService.evaluatePolicy(input.projectId, {
+        target: input.target,
+        branch: snapshot.branch,
+        isProtectedBranch: snapshot.branch ? isProtectedBranch(snapshot.branch, project.git) : false,
+        isDirty:
+          snapshot.stagedPaths.length > 0 ||
+          snapshot.unstagedPaths.length > 0 ||
+          snapshot.untrackedPaths.length > 0,
+        checksPassed: checksSummary ? checksSummary.results.filter((r) => r.passed).map((r) => r.id) : undefined,
+        checksFailed: checksSummary ? checksSummary.results.filter((r) => !r.passed).map((r) => r.id) : undefined,
+        dryRunCompleted: migrationPlan ? true : undefined,
+        dryRunSucceeded: migrationPlan ? migrationPlan.dryRunSucceeded : undefined,
+        hasDestructiveSql: migrationPlan ? migrationPlan.hasDestructiveStatements : undefined
+      });
+      for (const blocker of policyEval.blockers) {
+        if (!blockers.includes(blocker)) {
+          blockers.push(blocker);
+        }
+      }
+      warnings.push(...policyEval.warnings);
+    }
+
+    const planNonce = crypto.randomBytes(6).toString('hex');
+    const shortTag = planNonce.slice(0, 4).toUpperCase();
+    const planId = `release_${planNonce}`;
+    const approvalPhrase = `SHIP ${input.projectId} ${input.target.toUpperCase()} ${shortTag}`;
+    const createdAt = new Date();
+    const expiresAt = new Date(createdAt.getTime() + this.planTtlMs);
+
+    const plan: ReleasePlan = {
+      planId,
+      projectId: input.projectId,
+      target: input.target,
+      status: blockers.length > 0 ? 'blocked' : 'awaiting_approval',
+      createdAt: createdAt.toISOString(),
+      expiresAt: expiresAt.toISOString(),
+      approvalPhrase,
+      requiresApproval: true,
+      allowedOperations,
+      deploymentStrategy,
+      supabaseTarget: resolvedSupabaseTarget,
+      requestedFunctions,
+      snapshot,
+      steps,
+      warnings,
+      blockers,
+      checksSummary,
+      vercelInspection,
+      migrationPlan
+    };
+
+    this.plans.set(planId, { plan, executed: false });
+    return plan;
+  }
+
+  public getPlan(planId: string): ReleasePlan {
+    const entry = this.plans.get(planId);
+    if (!entry) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_NOT_FOUND,
+        message: `Release plan "${planId}" was not found or has been cleared.`,
+        recoverable: true,
+        suggestion: 'Generate a fresh release plan using ship_project.'
+      });
+    }
+    return entry.plan;
+  }
+
+  /**
+   * Executes an approved release plan (execute_ship_plan).
+   */
+  public async executeRelease(input: {
+    planId: string;
+    approvalPhrase: string;
+    approvedOperations: readonly ReleaseOperation[];
+    allowDestructiveMigrations?: boolean | undefined;
+  }): Promise<ReleaseExecutionReport> {
+    const entry = this.plans.get(input.planId);
+    if (!entry) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_NOT_FOUND,
+        message: `Release plan "${input.planId}" not found.`,
+        recoverable: true,
+        suggestion: 'Run ship_project to generate a new release plan.'
+      });
+    }
+
+    const { plan } = entry;
+
+    if (entry.executed) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_ALREADY_EXECUTED,
+        message: `Release plan "${plan.planId}" has already been executed.`,
+        recoverable: true,
+        suggestion: 'Generate a new plan with ship_project before running another release.'
+      });
+    }
+
+    if (Date.now() > Date.parse(plan.expiresAt)) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_EXPIRED,
+        message: `Release plan "${plan.planId}" expired at ${plan.expiresAt}.`,
+        recoverable: true,
+        suggestion: 'Generate a fresh plan with ship_project and request renewed approval.'
+      });
+    }
+
+    if (plan.status === 'blocked') {
+      throw new ShipwrightError({
+        code: ErrorCodes.PROTECTED_OPERATION,
+        message: `Release plan "${plan.planId}" is blocked and cannot execute: ${plan.blockers.join(' | ')}`,
+        recoverable: true,
+        details: { blockers: plan.blockers }
+      });
+    }
+
+    if (!timingSafeStringEqual(input.approvalPhrase.trim(), plan.approvalPhrase)) {
+      throw new ShipwrightError({
+        code: ErrorCodes.APPROVAL_INVALID,
+        message: 'Approval phrase does not match the release plan. Execution aborted.',
+        recoverable: true,
+        suggestion: 'Present the plan to the user and supply the exact approvalPhrase returned by ship_project.'
+      });
+    }
+
+    if (input.approvedOperations.length === 0) {
+      throw new ShipwrightError({
+        code: ErrorCodes.VALIDATION_ERROR,
+        message: 'At least one explicitly approved operation is required.',
+        recoverable: true
+      });
+    }
+
+    const allowedSet = new Set(plan.allowedOperations);
+    for (const op of input.approvedOperations) {
+      if (!allowedSet.has(op)) {
+        throw new ShipwrightError({
+          code: ErrorCodes.OPERATION_NOT_APPROVED,
+          message: `Operation "${op}" is not part of release plan "${plan.planId}".`,
+          recoverable: true,
+          details: { allowedOperations: plan.allowedOperations }
+        });
+      }
+    }
+
+    return this.locks.withLock(plan.projectId, `execute_ship_plan:${plan.planId}`, async () => {
+      // Re-verify repository state has not drifted since planning.
+      const currentSnapshot = await this.captureSnapshot(plan.projectId);
+      const drift = this.compareSnapshots(plan.snapshot, currentSnapshot);
+      if (drift.length > 0) {
+        throw new ShipwrightError({
+          code: ErrorCodes.PLAN_SNAPSHOT_MISMATCH,
+          message: `Repository state changed since plan "${plan.planId}" was created: ${drift.join('; ')}`,
+          recoverable: true,
+          suggestion: 'Re-run ship_project to inspect the new state and obtain fresh approval.',
+          details: { drift }
+        });
+      }
+
+      entry.executed = true;
+
+      const project = this.registry.get(plan.projectId);
+      const startedAt = Date.now();
+      const startedAtIso = new Date(startedAt).toISOString();
+      const correlationId = getCurrentCorrelationId() ?? createCorrelationId('rel');
+      const executedSteps: ExecutedStepRecord[] = [];
+      const warnings = [...plan.warnings];
+      let deployment: ReleaseExecutionReport['deployment'];
+      let failedError: ReleaseExecutionReport['error'];
+      let appliedMigrations: string[] = [];
+      let verificationHealthy: boolean | null = null;
+      let verificationSummary: string | null = null;
+
+      if (this.store) {
+        this.store.createRelease({
+          releaseId: plan.planId,
+          projectId: plan.projectId,
+          target: plan.target,
+          sourceBranch: currentSnapshot.branch,
+          commitSha: currentSnapshot.headOid,
+          status: 'executing',
+          requestedOperations: [...input.approvedOperations],
+          profileName: null,
+          startedAt: startedAtIso,
+          finishedAt: null,
+          durationMs: null,
+          deploymentId: null,
+          deploymentUrl: null,
+          deploymentState: null,
+          supabaseTarget: plan.supabaseTarget,
+          appliedMigrations: [],
+          errorCode: null,
+          errorMessage: null,
+          failureCategory: null,
+          failureIntegration: null,
+          verificationHealthy: null,
+          verificationSummary: null,
+          correlationId
+        });
+        this.store.appendEvent({
+          releaseId: plan.planId,
+          eventType: 'release_started',
+          severity: 'info',
+          message: `Started ${plan.target} release for "${plan.projectId}".`,
+          metadataJson: JSON.stringify({ correlationId, operations: input.approvedOperations }),
+          createdAt: startedAtIso
+        });
+      }
+
+      await this.emitNotification(plan.planId, {
+        eventId: `${plan.planId}_started`,
+        correlationId,
+        type: 'release_started',
+        projectId: plan.projectId,
+        target: plan.target,
+        releaseId: plan.planId,
+        summary: `Started ${plan.target} release for "${plan.projectId}".`,
+        timestamp: startedAtIso
+      });
+
+      const executionOrder: readonly ReleaseOperation[] = [
+        'run_checks',
+        'supabase_migrations',
+        'supabase_functions',
+        'git_push',
+        'vercel_deploy',
+        'verify_deployment'
+      ];
+
+      const requestedOps = new Set(input.approvedOperations);
+      const orderedOps = executionOrder.filter((op) => requestedOps.has(op));
+
+      for (const op of orderedOps) {
+        const stepStart = Date.now();
+        try {
+          if (op === 'run_checks') {
+            const summary = await this.checksService.runChecks(plan.projectId, { stopOnRequiredFailure: true });
+            if (!summary.passed) {
+              throw new ShipwrightError({
+                code: ErrorCodes.CHECK_FAILED,
+                message: `Required check(s) failed: ${summary.requiredFailed.join(', ')}`,
+                recoverable: true
+              });
+            }
+            executedSteps.push({
+              operation: op,
+              status: 'succeeded',
+              durationMs: Date.now() - stepStart,
+              summary: `All required checks passed (${summary.results.length} total).`
+            });
+          } else if (op === 'supabase_migrations') {
+            if (!plan.supabaseTarget || !plan.migrationPlan) {
+              throw new ShipwrightError({
+                code: ErrorCodes.SUPABASE_TARGET_NOT_FOUND,
+                message: 'No Supabase migration target present in plan.',
+                recoverable: false
+              });
+            }
+            const res = await this.migrationService.applyMigrations(plan.projectId, plan.supabaseTarget, {
+              expectedProjectRef: plan.migrationPlan.projectRef,
+              approvalPhrase: buildMigrationApprovalPhrase(
+                plan.projectId,
+                plan.supabaseTarget,
+                plan.migrationPlan.projectRef
+              ),
+              allowDestructive: input.allowDestructiveMigrations
+            });
+            appliedMigrations = [...plan.migrationPlan.pendingMigrations];
+            executedSteps.push({
+              operation: op,
+              status: 'succeeded',
+              durationMs: Date.now() - stepStart,
+              summary: `Applied Supabase migrations to "${res.target}" (${res.projectRef}).`
+            });
+          } else if (op === 'supabase_functions') {
+            if (!plan.supabaseTarget || !plan.migrationPlan || plan.requestedFunctions.length === 0) {
+              throw new ShipwrightError({
+                code: ErrorCodes.VALIDATION_ERROR,
+                message: 'No Supabase Edge Functions present in plan.',
+                recoverable: false
+              });
+            }
+            const res = await this.migrationService.deployFunctions(
+              plan.projectId,
+              plan.supabaseTarget,
+              plan.requestedFunctions,
+              {
+                expectedProjectRef: plan.migrationPlan.projectRef,
+                approvalPhrase: buildFunctionDeployApprovalPhrase(
+                  plan.projectId,
+                  plan.supabaseTarget,
+                  plan.migrationPlan.projectRef
+                )
+              }
+            );
+            executedSteps.push({
+              operation: op,
+              status: 'succeeded',
+              durationMs: Date.now() - stepStart,
+              summary: `Deployed Edge Function(s) [${res.deployedFunctions.join(', ')}] to "${res.target}".`
+            });
+          } else if (op === 'git_push') {
+            const isProtected = currentSnapshot.branch
+              ? isProtectedBranch(currentSnapshot.branch, project.git)
+              : false;
+            const res = await this.gitService.push(plan.projectId, {
+              allowProtectedApproval: isProtected && plan.target === 'production' && project.git.allowProtectedPush
+            });
+            executedSteps.push({
+              operation: op,
+              status: 'succeeded',
+              durationMs: Date.now() - stepStart,
+              summary: `Pushed "${res.branch}" to "${res.remote}".`,
+              details: { triggersProductionDeployment: res.triggersProductionDeployment }
+            });
+          } else if (op === 'vercel_deploy') {
+            const res = await this.deploymentService.deploy(plan.projectId, {
+              target: plan.target,
+              approvalPhrase:
+                plan.target === 'production'
+                  ? buildVercelProductionApprovalPhrase(plan.projectId)
+                  : undefined
+            });
+            deployment = {
+              id: res.id,
+              url: res.url,
+              state: res.state
+            };
+            executedSteps.push({
+              operation: op,
+              status: 'succeeded',
+              durationMs: Date.now() - stepStart,
+              summary: `Triggered Vercel ${plan.target} deployment (${res.id}).`,
+              details: { id: res.id, url: res.url, state: res.state }
+            });
+          } else if (op === 'verify_deployment') {
+            if (deployment && deployment.id !== 'unknown') {
+              const status = await this.deploymentService.status(plan.projectId, deployment.id);
+              deployment = {
+                id: status.id,
+                url: status.url ?? deployment.url,
+                state: status.state
+              };
+              if (status.state === 'failed' || status.state === 'canceled') {
+                throw new ShipwrightError({
+                  code: ErrorCodes.VERCEL_OPERATION_FAILED,
+                  message: `Vercel deployment "${status.id}" ended with state "${status.state}".`,
+                  recoverable: true
+                });
+              }
+              if (this.healthService && project.healthChecks?.endpoints.length) {
+                const hc = await this.healthService.check(plan.projectId, {
+                  releaseId: plan.planId,
+                  deploymentId: status.id
+                });
+                verificationHealthy = hc.healthy;
+                verificationSummary = hc.healthy
+                  ? `Health check passed (${hc.finalStatusCode ?? 'ok'}).`
+                  : `Health check failed (${hc.error ?? hc.finalStatusCode ?? 'error'}).`;
+                if (!hc.healthy) {
+                  throw new ShipwrightError({
+                    code: ErrorCodes.HEALTH_CHECK_FAILED,
+                    message: verificationSummary,
+                    recoverable: true
+                  });
+                }
+              } else {
+                verificationHealthy = status.state === 'ready' ? null : false;
+                verificationSummary = `Vercel deployment state: ${status.state} (no HTTP health endpoint configured).`;
+              }
+              executedSteps.push({
+                operation: op,
+                status: 'succeeded',
+                durationMs: Date.now() - stepStart,
+                summary: `Verified Vercel deployment "${status.id}" state: ${status.state}.`,
+                details: { id: status.id, url: status.url, state: status.state, verificationSummary }
+              });
+            } else {
+              const inspection = await this.deploymentService.inspect(plan.projectId);
+              const latest = inspection.remoteInfo?.latestDeployment as
+                | { id?: string; url?: string | null; state?: string }
+                | undefined;
+              executedSteps.push({
+                operation: op,
+                status: 'succeeded',
+                durationMs: Date.now() - stepStart,
+                summary: latest?.id
+                  ? `Inspected latest Vercel deployment "${latest.id}" (${latest.state ?? 'unknown'}).`
+                  : 'Checked Vercel integration state; no new deployment identifier returned yet.'
+              });
+            }
+          }
+        } catch (error) {
+          const swError = toShipwrightError(error, ErrorCodes.RELEASE_STEP_FAILED);
+          executedSteps.push({
+            operation: op,
+            status: 'failed',
+            durationMs: Date.now() - stepStart,
+            summary: swError.message
+          });
+          failedError = {
+            code: swError.code,
+            message: swError.message,
+            failedOperation: op
+          };
+          // Mark remaining steps as skipped so the report accurately shows partial execution.
+          const currentIndex = orderedOps.indexOf(op);
+          for (const skippedOp of orderedOps.slice(currentIndex + 1)) {
+            executedSteps.push({
+              operation: skippedOp,
+              status: 'skipped',
+              durationMs: 0,
+              summary: `Skipped because previous step "${op}" failed.`
+            });
+          }
+          break;
+        }
+      }
+
+      const completedAt = Date.now();
+      const completedAtIso = new Date(completedAt).toISOString();
+      const totalDurationMs = completedAt - startedAt;
+      const succeededCount = executedSteps.filter((s) => s.status === 'succeeded').length;
+      const status: ReleaseExecutionReport['status'] = !failedError
+        ? 'succeeded'
+        : succeededCount > 0
+          ? 'partial_failure'
+          : 'failed';
+
+      if (this.store) {
+        const failureIntegration = failedError
+          ? failedError.failedOperation === 'git_push'
+            ? 'git'
+            : failedError.failedOperation === 'vercel_deploy'
+              ? 'vercel'
+              : failedError.failedOperation === 'supabase_migrations' || failedError.failedOperation === 'supabase_functions'
+                ? 'supabase'
+                : failedError.failedOperation === 'verify_deployment'
+                  ? (failedError.code === ErrorCodes.HEALTH_CHECK_FAILED ? 'http' : 'vercel')
+                  : 'checks'
+          : null;
+
+        this.store.updateRelease(plan.planId, {
+          status: status as PersistedReleaseStatus,
+          finishedAt: completedAtIso,
+          durationMs: totalDurationMs,
+          deploymentId: deployment?.id ?? null,
+          deploymentUrl: deployment?.url ?? null,
+          deploymentState: deployment?.state ?? null,
+          appliedMigrations,
+          errorCode: failedError?.code ?? null,
+          errorMessage: failedError?.message ?? null,
+          failureCategory: failedError?.code ?? null,
+          failureIntegration,
+          verificationHealthy,
+          verificationSummary
+        });
+
+        for (let idx = 0; idx < executedSteps.length; idx += 1) {
+          const s = executedSteps[idx]!;
+          this.store.addStep({
+            releaseId: plan.planId,
+            stepOrder: idx + 1,
+            operation: s.operation,
+            status: s.status,
+            durationMs: s.durationMs,
+            summary: s.summary,
+            detailsJson: s.details ? JSON.stringify(s.details) : null,
+            createdAt: completedAtIso
+          });
+        }
+
+        this.store.appendEvent({
+          releaseId: plan.planId,
+          eventType: failedError ? 'release_failed' : 'release_succeeded',
+          severity: failedError ? 'error' : 'info',
+          message: failedError
+            ? `Release "${plan.planId}" ended with "${status}": ${failedError.message}`
+            : `Release "${plan.planId}" succeeded in ${totalDurationMs}ms.`,
+          metadataJson: JSON.stringify({ correlationId, status }),
+          createdAt: completedAtIso
+        });
+      }
+
+      await this.emitNotification(plan.planId, {
+        eventId: `${plan.planId}_${failedError ? 'failed' : 'succeeded'}`,
+        correlationId,
+        type: failedError
+          ? failedError.code === ErrorCodes.HEALTH_CHECK_FAILED
+            ? 'deployment_unhealthy'
+            : 'release_failed'
+          : 'release_succeeded',
+        projectId: plan.projectId,
+        target: plan.target,
+        releaseId: plan.planId,
+        summary: failedError
+          ? `Release "${plan.planId}" ended with "${status}": ${failedError.message}`
+          : `Release "${plan.planId}" succeeded in ${totalDurationMs}ms.`,
+        timestamp: completedAtIso,
+        ...(deployment ? { metadata: { deploymentId: deployment.id, deploymentState: deployment.state } } : {})
+      });
+
+      return {
+        planId: plan.planId,
+        projectId: plan.projectId,
+        target: plan.target,
+        status,
+        startedAt: startedAtIso,
+        completedAt: completedAtIso,
+        durationMs: totalDurationMs,
+        executedSteps,
+        ...(deployment ? { deployment } : {}),
+        warnings,
+        ...(failedError ? { error: failedError } : {})
+      };
+    });
+  }
+}
