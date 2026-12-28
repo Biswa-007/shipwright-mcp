@@ -1,4 +1,4 @@
-# Shipwright Configuration Reference (`v0.3.0`)
+# Shipwright Configuration Reference (`v0.5 M1`)
 
 Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLite state directory. All v0.1.0 configs remain fully compatible — every v0.2.0 and v0.3.0 section is optional.
 
@@ -22,9 +22,9 @@ Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLi
 ## Project Sections
 
 ### Core (v0.1.0)
-- `git`: `remote`, `productionBranch`, `protectedBranches`, `allowProtectedPush`
-- `checks[]`: `id`, `executable`, `args`, `required`, `timeoutMs`, optional relative `cwd`
-- `vercel`: `enabled`, `mode` (`git` | `cli`), `productionBranch`, `projectName`, `orgId`, `projectId`, `scope`, `initialDeployCompleted`
+- `git`: `remote`, `productionBranch`, optional `stagingBranch`, `protectedBranches`, `allowProtectedPush`
+- `checks[]`: `id`, `executable`, `args`, `required`, `timeoutMs`, optional relative `cwd`, optional `envAllowlist` (unique uppercase non-secret env var names only — privileged tokens, passwords, connection strings, DSNs, webhooks, credential-file pointers, and `SHIPWRIGHT_*` notification secrets are rejected at both config load and runtime; see [SECURITY.md](SECURITY.md))
+- `vercel`: `enabled`, `mode` (`git` | `cli`), `productionBranch`, optional `stagingBranch`, `projectName`, `orgId`, `projectId`, `scope`, `initialDeployCompleted`
 - `supabase`: `enabled`, `workdir`, `targets.<name>` (`projectRef`, `environment`, `allowDestructiveMigrations`)
 
 ### v0.2.0 / v0.3.0 Extensions (all optional)
@@ -45,3 +45,5 @@ Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLi
   - `description`, `target` (`preview` | `staging` | `production`), `runChecks`, `deployVercel`, `applyMigrations`, `supabaseTarget`, `edgeFunctions`, `runHealthChecks`, `requireApproval`
 
 See [examples/shipwright.config.example.json](../examples/shipwright.config.example.json) for a starter config.
+
+> **Security note:** `envAllowlist` controls environment-variable inheritance only. Check scripts still run under the same OS user as Shipwright and can read files accessible to that user (including ignored `.env*` files and CLI auth stores) unless an OS-level sandbox is introduced in a future milestone.

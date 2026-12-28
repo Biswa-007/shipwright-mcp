@@ -168,7 +168,7 @@ export class MigrationService {
       allowDestructive?: boolean | undefined;
     }
   ): Promise<SupabaseApplyResult> {
-    const { root, config, target } = await this.requireSupabaseTarget(projectId, targetName);
+    const { root, config, target, environment } = await this.requireSupabaseTarget(projectId, targetName);
 
     if (options.expectedProjectRef !== target.projectRef) {
       throw new ShipwrightError({
@@ -192,7 +192,8 @@ export class MigrationService {
     return this.locks.withLock(projectId, `supabase_apply_migrations:${targetName}`, async () => {
       const plan = await this.planMigrations(projectId, targetName);
       if (this.policyService) {
-        const dbPolicyTarget = target.environment === 'production' ? 'production' : target.environment === 'preview' ? 'preview' : 'staging';
+        const dbPolicyTarget =
+          environment === 'production' ? 'production' : environment === 'preview' ? 'preview' : 'staging';
         const policyEval = this.policyService.evaluatePolicy(projectId, {
           target: dbPolicyTarget,
           dryRunCompleted: true,

@@ -356,6 +356,12 @@
                 "maxLength": 128,
                 "pattern": "^[a-zA-Z0-9._/@-]+$"
               },
+              "stagingBranch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              },
               "protectedBranches": {
                 "default": [
                   "main"
@@ -448,6 +454,15 @@
                 "cwd": {
                   "type": "string",
                   "minLength": 1
+                },
+                "envAllowlist": {
+                  "description": "Explicitly approved non-secret environment variable names forwarded to this check.",
+                  "maxItems": 32,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[A-Z_][A-Z0-9_]*$"
+                  }
                 }
               },
               "required": [
@@ -476,6 +491,12 @@
                 ]
               },
               "productionBranch": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[a-zA-Z0-9._/@-]+$"
+              },
+              "stagingBranch": {
                 "type": "string",
                 "minLength": 1,
                 "maxLength": 128,

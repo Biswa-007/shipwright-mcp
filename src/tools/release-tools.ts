@@ -22,12 +22,14 @@ export function registerReleaseTools(server: McpServer, releaseService: ReleaseS
         'Generate an ordered, read-only release plan for a project (does NOT commit, push, deploy, or apply migrations). Captures a repository snapshot, checks remote sync, runs validation checks, inspects Vercel/Supabase targets, highlights risks/blockers, and returns a plan_id plus unique approval_phrase.',
       inputSchema: z.object({
         project_id: z.string().min(1).describe('Registered Shipwright project identifier.'),
-        target: z.enum(['preview', 'production']).describe('Target release environment.'),
+        target: z
+          .enum(['preview', 'staging', 'production'])
+          .describe('Target release environment ("staging" enforces staging policies, blocks production branches/DB targets, and never passes --prod to Vercel).'),
         include_supabase: z.boolean().optional().describe('Inspect Supabase migrations/functions as part of the plan.'),
         supabase_target: z
           .string()
           .optional()
-          .describe('Explicit Supabase target name (defaults to "production" for production or "staging" for preview).'),
+          .describe('Explicit Supabase target name (defaults to "production" for production or "staging" for preview/staging).'),
         requested_operations: z
           .array(ReleaseOperationSchema)
           .optional()

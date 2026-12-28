@@ -88,6 +88,8 @@ export class ChecksService {
         args: check.args,
         cwd,
         timeoutMs: check.timeoutMs,
+        envProfile: 'check',
+        envAllowlist: check.envAllowlist,
         allowExecutables: allowedExecutables
       });
 

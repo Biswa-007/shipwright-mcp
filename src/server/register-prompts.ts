@@ -27,7 +27,7 @@ export function registerAllPrompts(server: McpServer): void {
               `3. Call policy_inspect / policy_explain for target "${target}".`,
               profile
                 ? `4. Call ship_with_profile("${project_id}", "${profile}").`
-                : `4. Call ship_project("${project_id}", "${target === 'production' ? 'production' : 'preview'}").`,
+                : `4. Call ship_project("${project_id}", "${target}").`,
               '5. Present the release plan, warnings, blockers, migration impact, and approval phrase. Do NOT call execute_ship_plan without my explicit confirmation.'
             ].join('\n')
           }

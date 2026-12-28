@@ -126,7 +126,7 @@ export class ProfileService {
     const resolved = this.inspectProfile(projectId, profileName);
     const p = resolved.profile;
 
-    const releaseTarget = p.target === 'production' ? 'production' : 'preview';
+    const releaseTarget = p.target;
     const requestedOperations: ReleaseOperation[] = [];
 
     if (p.runChecks.length > 0 || project.checks.length > 0) {

@@ -201,6 +201,33 @@ export function assertSafeGitRef(value: string, label: string): string {
   return value;
 }
 
+const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
+
+/**
+ * Neutralize repository-local Git config keys that can execute arbitrary programs
+ * during Shipwright operations (fsmonitor, pager, external diff, hooks).
+ */
+const SAFE_GIT_BASE_CONFIG_ARGS: readonly string[] = [
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'core.pager=cat',
+  '-c',
+  'diff.external=',
+  '-c',
+  `core.hooksPath=${NULL_DEVICE}`
+];
+
+/**
+ * Additionally neutralize credential helpers for local-only operations that do not
+ * authenticate against a remote. Network operations (fetch, pull, push) retain
+ * user-configured credential helpers for legitimate HTTPS auth.
+ */
+const SAFE_GIT_LOCAL_EXTRA_ARGS: readonly string[] = [
+  '-c',
+  'credential.helper='
+];
+
 export class GitClient {
   private readonly runner: CommandRunner;
 
@@ -211,13 +238,18 @@ export class GitClient {
   private async exec(
     cwd: string,
     args: readonly string[],
-    timeoutMs = 60_000
+    timeoutMs = 60_000,
+    options?: { allowCredentialHelper?: boolean | undefined }
   ): Promise<{ stdout: string; stderr: string; exitCode: number | null; timedOut: boolean; truncatedStdout: boolean }> {
+    const configArgs = options?.allowCredentialHelper
+      ? SAFE_GIT_BASE_CONFIG_ARGS
+      : [...SAFE_GIT_BASE_CONFIG_ARGS, ...SAFE_GIT_LOCAL_EXTRA_ARGS];
     const result = await this.runner.run({
       executable: 'git',
-      args,
+      args: [...configArgs, ...args],
       cwd,
-      timeoutMs
+      timeoutMs,
+      envProfile: 'git'
     });
     if (result.timedOut) {
       throw new ShipwrightError({
@@ -271,7 +303,7 @@ export class GitClient {
     options?: { staged?: boolean | undefined; stat?: boolean | undefined; paths?: readonly string[] | undefined }
   ): Promise<GitDiffResult> {
     await this.assertGitRepository(cwd);
-    const args: string[] = ['diff', '--no-ext-diff', '--no-color'];
+    const args: string[] = ['diff', '--no-ext-diff', '--no-textconv', '--no-color'];
     if (options?.staged) {
       args.push('--cached');
     }
@@ -421,7 +453,7 @@ export class GitClient {
     }
     args.push(safeRemote);
 
-    const res = await this.exec(cwd, args, 60_000);
+    const res = await this.exec(cwd, args, 60_000, { allowCredentialHelper: true });
     if (res.exitCode !== 0) {
       throw new ShipwrightError({
         code: ErrorCodes.GIT_OPERATION_FAILED,
@@ -442,7 +474,9 @@ export class GitClient {
     const safeRemote = assertSafeGitRef(remote, 'remote');
     const safeBranch = assertSafeGitRef(branch, 'branch');
 
-    const res = await this.exec(cwd, ['pull', '--ff-only', safeRemote, safeBranch], 60_000);
+    const res = await this.exec(cwd, ['pull', '--ff-only', safeRemote, safeBranch], 60_000, {
+      allowCredentialHelper: true
+    });
     if (res.exitCode !== 0) {
       throw new ShipwrightError({
         code: ErrorCodes.GIT_FAST_FORWARD_FAILED,
@@ -517,7 +551,7 @@ export class GitClient {
     // Never pass --force or --force-with-lease.
     args.push(safeRemote, safeBranch);
 
-    const res = await this.exec(cwd, args, 60_000);
+    const res = await this.exec(cwd, args, 60_000, { allowCredentialHelper: true });
     if (res.exitCode !== 0) {
       throw new ShipwrightError({
         code: ErrorCodes.GIT_OPERATION_FAILED,
@@ -599,7 +633,11 @@ export class GitClient {
       }
     }
 
-    const diffRes = await this.exec(cwd, ['diff', '--name-status', '--no-ext-diff', `${safeBase}...${safeHead}`], 20_000);
+    const diffRes = await this.exec(
+      cwd,
+      ['diff', '--name-status', '--no-ext-diff', '--no-textconv', `${safeBase}...${safeHead}`],
+      20_000
+    );
     const files: Array<{ path: string; status: string }> = [];
     if (diffRes.exitCode === 0) {
       for (const line of diffRes.stdout.split('\n')) {
@@ -632,8 +670,8 @@ export class GitClient {
     await this.assertGitRepository(cwd);
     const safeBase = assertSafeGitRef(baseRef, 'baseRef');
     const args = includeWorkingTree
-      ? ['diff', '--name-status', '--no-ext-diff', safeBase]
-      : ['diff', '--name-status', '--no-ext-diff', `${safeBase}...HEAD`];
+      ? ['diff', '--name-status', '--no-ext-diff', '--no-textconv', safeBase]
+      : ['diff', '--name-status', '--no-ext-diff', '--no-textconv', `${safeBase}...HEAD`];
     const res = await this.exec(cwd, args, 20_000);
     if (res.exitCode !== 0) {
       throw new ShipwrightError({

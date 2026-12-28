@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { z } from 'zod';
+import { SAFE_ENV_VAR_NAME_REGEX, validateEnvAllowlistEntries } from '../core/command-runner.js';
 
 const PROJECT_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SAFE_CHECK_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -8,7 +9,6 @@ const SAFE_GIT_NAME_REGEX = /^[a-zA-Z0-9._/@-]+$/;
 const SUPABASE_PROJECT_REF_REGEX = /^[a-z0-9]{10,40}$/;
 const SAFE_PROFILE_NAME_REGEX = /^[a-z0-9][a-z0-9_-]{0,62}$/;
 const SAFE_DOMAIN_REGEX = /^(?:\*\.)?[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$/;
-const SAFE_ENV_VAR_NAME_REGEX = /^[A-Z_][A-Z0-9_]*$/;
 
 const FORBIDDEN_SECRET_PATTERNS: readonly RegExp[] = [
   /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b/,
@@ -40,9 +40,24 @@ export const CheckConfigSchema = z
     args: z.array(z.string().max(512)).max(64).default([]),
     required: z.boolean().default(true),
     timeoutMs: z.number().int().min(1_000).max(900_000).default(120_000),
-    cwd: z.string().min(1).optional()
+    cwd: z.string().min(1).optional(),
+    envAllowlist: z
+      .array(
+        z
+          .string()
+          .regex(SAFE_ENV_VAR_NAME_REGEX, 'Environment variable name must use uppercase letters, digits, and underscores.')
+      )
+      .max(32)
+      .optional()
+      .describe('Explicitly approved non-secret environment variable names forwarded to this check.')
   })
   .superRefine((check, ctx) => {
+    for (const issue of validateEnvAllowlistEntries(check.envAllowlist ?? [])) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Check "${check.id}": ${issue}`
+      });
+    }
     for (const arg of check.args) {
       if (arg.includes('\0')) {
         ctx.addIssue({
@@ -70,6 +85,12 @@ export const GitConfigSchema = z.strictObject({
     .max(128)
     .regex(SAFE_GIT_NAME_REGEX, 'Invalid Git branch name.')
     .default('main'),
+  stagingBranch: z
+    .string()
+    .min(1)
+    .max(128)
+    .regex(SAFE_GIT_NAME_REGEX, 'Invalid Git staging branch name.')
+    .optional(),
   protectedBranches: z
     .array(z.string().min(1).max(128).regex(SAFE_GIT_NAME_REGEX, 'Invalid protected branch name.'))
     .default(['main']),
@@ -87,6 +108,7 @@ export const VercelConfigSchema = z.strictObject({
   enabled: z.boolean().default(false),
   mode: z.enum(['git', 'cli']).default('git'),
   productionBranch: z.string().min(1).max(128).regex(SAFE_GIT_NAME_REGEX).optional(),
+  stagingBranch: z.string().min(1).max(128).regex(SAFE_GIT_NAME_REGEX).optional(),
   projectName: z.string().min(1).max(128).optional(),
   orgId: z.string().min(1).max(128).optional(),
   projectId: z.string().min(1).max(128).optional(),

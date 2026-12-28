@@ -18,6 +18,14 @@ import type { McpServer } from '@modelcontextprotocol/server';
 
 const execFileAsync = promisify(execFile);
 
+function stripGitConfigArgs(args: readonly string[]): readonly string[] {
+  let i = 0;
+  while (args[i] === '-c' && i + 1 < args.length) {
+    i += 2;
+  }
+  return args.slice(i);
+}
+
 function createMockRunner(
   handler: (req: CommandRequest) => Partial<CommandResult> | Promise<Partial<CommandResult>>
 ): CommandRunner {
@@ -137,8 +145,9 @@ describe('GitHub integration (mocked CLI)', () => {
 
     const runner = createMockRunner((req) => {
       if (req.executable === 'git') {
-        if (req.args[0] === 'rev-parse') return { stdout: 'true\n' };
-        if (req.args[0] === 'remote') {
+        const gitArgs = stripGitConfigArgs(req.args);
+        if (gitArgs[0] === 'rev-parse') return { stdout: 'true\n' };
+        if (gitArgs[0] === 'remote') {
           return {
             stdout:
               'origin\thttps://user:ghp_secretTokenValue1234567890@github.com/acme/app.git (fetch)\n'
@@ -389,9 +398,10 @@ describe('GitHub integration (mocked CLI)', () => {
 
     const runner = createMockRunner((req) => {
       if (req.executable === 'git') {
-        if (req.args[0] === 'rev-parse') return { stdout: 'true\n' };
-        if (req.args[0] === 'remote') return { stdout: '' };
-        if (req.args[0] === 'branch') {
+        const gitArgs = stripGitConfigArgs(req.args);
+        if (gitArgs[0] === 'rev-parse') return { stdout: 'true\n' };
+        if (gitArgs[0] === 'remote') return { stdout: '' };
+        if (gitArgs[0] === 'branch') {
           return { stdout: 'main\x1f \x1forigin/main\x1faaa111\nfeat/new\x1f*\x1f\x1fbbb222\n' };
         }
         return {};

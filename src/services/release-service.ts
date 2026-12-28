@@ -4,7 +4,7 @@ import type { ProjectRegistry } from '../config/project-registry.js';
 import { ErrorCodes, ShipwrightError, toShipwrightError } from '../core/errors.js';
 import { resolveExistingDirectory } from '../core/path-validator.js';
 import type { ProjectLockManager } from '../core/process-lock.js';
-import { createCorrelationId, getCurrentCorrelationId, type ReleaseTarget } from '../core/types.js';
+import { createCorrelationId, getCurrentCorrelationId, type ExtendedReleaseTarget } from '../core/types.js';
 import type { NotificationEvent, NotificationProvider } from '../providers/types.js';
 import { GitClient } from '../integrations/git/git-client.js';
 import { SupabaseClient } from '../integrations/supabase/supabase-client.js';
@@ -82,7 +82,7 @@ export interface RepositorySnapshot {
 export interface ReleasePlan {
   planId: string;
   projectId: string;
-  target: ReleaseTarget;
+  target: ExtendedReleaseTarget;
   status: 'awaiting_approval' | 'blocked';
   createdAt: string;
   expiresAt: string;
@@ -112,7 +112,7 @@ export interface ExecutedStepRecord {
 export interface ReleaseExecutionReport {
   planId: string;
   projectId: string;
-  target: ReleaseTarget;
+  target: ExtendedReleaseTarget;
   status: 'succeeded' | 'partial_failure' | 'failed';
   startedAt: string;
   completedAt: string;
@@ -295,7 +295,7 @@ export class ReleaseService {
    */
   public async planRelease(input: {
     projectId: string;
-    target: ReleaseTarget;
+    target: ExtendedReleaseTarget;
     includeSupabase?: boolean | undefined;
     supabaseTarget?: string | undefined;
     requestedOperations?: readonly ReleaseOperation[] | undefined;
@@ -350,6 +350,21 @@ export class ReleaseService {
       );
     }
 
+    // 1b. Explicit branch/target mapping guards (prevent silent staging -> production promotion)
+    const prodBranch = project.vercel?.productionBranch ?? project.git.productionBranch;
+    const stagingBranch = project.vercel?.stagingBranch ?? project.git.stagingBranch;
+    if (input.target === 'staging') {
+      if (snapshot.branch && snapshot.branch === prodBranch) {
+        blockers.push(
+          `Cannot execute a staging release from production branch "${snapshot.branch}". Use a non-production branch or explicitly target "production".`
+        );
+      } else if (stagingBranch && snapshot.branch && snapshot.branch !== stagingBranch) {
+        blockers.push(
+          `Staging release requires configured staging branch "${stagingBranch}", but current branch is "${snapshot.branch}".`
+        );
+      }
+    }
+
     // 2. Run configured validation checks (read-only verification)
     let checksSummary: RunChecksSummary | null = null;
     const shouldRunChecks = input.runChecks !== false && project.checks.length > 0 && wants('run_checks');
@@ -395,16 +410,16 @@ export class ReleaseService {
       vercelInspection = await this.deploymentService.inspect(input.projectId);
       warnings.push(...vercelInspection.warnings);
 
-      const prodBranch = project.vercel.productionBranch ?? project.git.productionBranch;
+      const vercelTargetLabel = input.target === 'production' ? 'production' : 'preview';
       if (input.target === 'preview' && snapshot.branch === prodBranch && project.vercel.mode === 'git') {
         blockers.push(
           `Cannot execute a preview release from production branch "${snapshot.branch}" in Git-integrated Vercel mode.`
         );
       }
 
-      if (input.target === 'preview' && project.vercel.mode === 'cli' && vercelInspection.isFirstDeploymentRisk) {
+      if (input.target !== 'production' && project.vercel.mode === 'cli' && vercelInspection.isFirstDeploymentRisk) {
         blockers.push(
-          'First Vercel deployment risk detected: refusing preview deploy until an initial deployment exists.'
+          `First Vercel deployment risk detected: refusing ${input.target} deploy until an initial deployment exists.`
         );
       }
 
@@ -412,12 +427,16 @@ export class ReleaseService {
         deploymentStrategy = 'git_auto_deploy';
         if (wants('verify_deployment')) {
           allowedOperations.push('verify_deployment');
-          steps.push(`Monitor Git-integrated Vercel ${input.target} deployment (avoiding duplicate CLI deploy)`);
+          steps.push(`Monitor Git-integrated Vercel ${vercelTargetLabel} deployment for ${input.target} (avoiding duplicate CLI deploy)`);
         }
       } else if (wants('vercel_deploy')) {
         deploymentStrategy = 'cli_deploy';
         allowedOperations.push('vercel_deploy');
-        steps.push(`Execute Vercel CLI ${input.target} deployment`);
+        steps.push(
+          input.target === 'staging'
+            ? 'Execute Vercel CLI preview deployment for staging release (never --prod)'
+            : `Execute Vercel CLI ${input.target} deployment`
+        );
         if (wants('verify_deployment')) {
           allowedOperations.push('verify_deployment');
           steps.push('Verify Vercel deployment status');
@@ -432,11 +451,18 @@ export class ReleaseService {
 
     if (input.includeSupabase && project.supabase?.enabled) {
       resolvedSupabaseTarget = input.supabaseTarget ?? (input.target === 'production' ? 'production' : 'staging');
-      if (!project.supabase.targets[resolvedSupabaseTarget]) {
+      const targetCfg = project.supabase.targets[resolvedSupabaseTarget];
+      if (!targetCfg) {
         blockers.push(
           `Supabase target "${resolvedSupabaseTarget}" is not configured for project "${input.projectId}".`
         );
       } else {
+        const resolvedEnv = targetCfg.environment ?? (resolvedSupabaseTarget === 'production' ? 'production' : 'staging');
+        if (input.target !== 'production' && resolvedEnv === 'production') {
+          blockers.push(
+            `Cannot target production Supabase environment "${resolvedSupabaseTarget}" during a "${input.target}" release. Select target="production" explicitly.`
+          );
+        }
         migrationPlan = await this.migrationService.planMigrations(input.projectId, resolvedSupabaseTarget);
         warnings.push(...migrationPlan.warnings);
 
@@ -785,10 +811,12 @@ export class ReleaseService {
               details: { triggersProductionDeployment: res.triggersProductionDeployment }
             });
           } else if (op === 'vercel_deploy') {
+            const vercelDeployTarget: 'preview' | 'production' =
+              plan.target === 'production' ? 'production' : 'preview';
             const res = await this.deploymentService.deploy(plan.projectId, {
-              target: plan.target,
+              target: vercelDeployTarget,
               approvalPhrase:
-                plan.target === 'production'
+                vercelDeployTarget === 'production'
                   ? buildVercelProductionApprovalPhrase(plan.projectId)
                   : undefined
             });
@@ -801,8 +829,11 @@ export class ReleaseService {
               operation: op,
               status: 'succeeded',
               durationMs: Date.now() - stepStart,
-              summary: `Triggered Vercel ${plan.target} deployment (${res.id}).`,
-              details: { id: res.id, url: res.url, state: res.state }
+              summary:
+                plan.target === 'staging'
+                  ? `Triggered Vercel preview deployment for staging release (${res.id}).`
+                  : `Triggered Vercel ${vercelDeployTarget} deployment (${res.id}).`,
+              details: { id: res.id, url: res.url, state: res.state, vercelTarget: vercelDeployTarget }
             });
           } else if (op === 'verify_deployment') {
             if (deployment && deployment.id !== 'unknown') {
