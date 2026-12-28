@@ -7,7 +7,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **Project:** `shipwright-mcp` v0.4.0 (expanded v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0)
 - **Type:** Multi-project STDIO Model Context Protocol (MCP) developer operations platform.
 - **Runtime:** Node.js `v24.22.2` (`engines.node >= 22.5.0`, built-in `node:sqlite`), ESM, strict TypeScript `5.9.3`.
-- **Git:** Initialized on `main` with updated `.gitignore` (baseline commit pending user `user.name`/`user.email`).
+- **Git:** Initialized on `main`, baseline commit `b8de88c` (`feat: establish Shipwright v0.4.0`), local identity configured (`Biswajeet Das <Biswajeetdas079@gmail.com>`), no tags/remotes yet. Working tree has 3 uncommitted Supabase parser fixes + doc updates.
 - **Config:** `SHIPWRIGHT_CONFIG` -> `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` (JSON Schema: `docs/schemas/shipwright.config.schema.json`).
 - **State DB:** `SHIPWRIGHT_STATE_DIR/shipwright.db` -> `$XDG_STATE_HOME/shipwright/shipwright.db` -> `~/.local/state/shipwright/shipwright.db`.
 
@@ -33,7 +33,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **Tools (`src/tools/`):** **59 MCP tools** total (+7 GitHub Actions + `shipwright_doctor`*).
 - **Server (`src/server/`):** `create-server.ts` (`SHIPWRIGHT_VERSION = '0.4.0'`, project-aware notification routing), `register-tools.ts`, `register-resources.ts` (6 resources), `register-prompts.ts` (4 prompts).
 - **Scripts (`scripts/`):** `generate-config-schema.mjs`*, `live-integration-test.mjs`*.
-- **Docs (`docs/`):** `ARCHITECTURE.md`, `SECURITY.md`, `CONFIGURATION.md`, `PROVIDERS.md`, `SECURITY_AUDIT_V0.4.md`*, `V0.4_RELEASE_READINESS.md`*, `schemas/shipwright.config.schema.json`*.
+- **Docs (`docs/` & root):** Public packaged docs: `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/PROVIDERS.md`, `docs/schemas/shipwright.config.schema.json`*. Repository-only (excluded from npm tarball): `V0_4_RELEASE_READINESS.md`*, `V0_5_ROADMAP.md`*, `docs/V0.4_RELEASE_READINESS.md`* (archived/sanitized stub), `docs/SECURITY_AUDIT_V0.4.md`*. Root `LICENSE`* (MIT, Copyright 2026 Biswajeet Das).
 
 ## Verification Matrix
 
@@ -42,13 +42,43 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 | v0.1.0 | PASS — 7 files, 31/31 tests (22 tools) |
 | v0.2.0 | PASS — 14 files, 102/102 tests (42 tools) |
 | v0.3.0 | PASS — 16 files, 104/104 tests (51 tools, 6 resources, 4 prompts) |
-| v0.4.0 | PASS — 21 files, 153/153 tests (59 tools, 6 resources, 4 prompts, schema check, `npm pack --dry-run`, security audit fixes) |
+| v0.4.0 | PASS (local) — 21 files, 153/153 tests (59 tools, 6 resources, 4 prompts, schema check, `npm pack --dry-run`, security audit fixes) |
+| v0.4.0 + 3 Supabase fixes + hygiene pass | PASS (local + live read-only Supabase + npm E404 check) — 21 files, 160/160 tests (`2.73s`), typecheck, build, schema check, `npm pack --dry-run` (`160` files, `170.7 kB` packed, `887.1 kB` unpacked, `0` `.map`, `0` internal docs, `LICENSE` included) |
 
 ### Live vs Mocked Status
-- **Live verified:** Git CLI (`2.43.0`), Node 24 `node:sqlite` persistence & permissions, loopback HTTP health checks & webhooks (HMAC, retries, byte caps, POST redirect blocking), SSRF/DNS-pinning guards, policy non-bypass, monorepo BFS impact, analytics, schema generation/check, `shipwright_doctor`, spawned STDIO MCP protocol.
-- **Mocked (CLIs unavailable here):** `gh`, `vercel`, `supabase` (all confirmed `installed: false` via `npm run test:live:discover`).
+- **Live verified (read-only / local):** Git CLI (`2.43.0`), `gh` CLI read-only (`github_inspect`, `github_list_workflows`), `vercel` CLI read-only (`vercel_inspect`, `vercel_list_deployments`), `supabase` CLI `3.8.0` read-only (`supabase_inspect`, `supabase_migration_plan` on `evolvr-preview` / `staging` — `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings, `hasDestructiveStatements: true`, `dryRunSucceeded: true`), npm registry read-only `npm view` (`E404` on `https://registry.npmjs.org/shipwright-mcp` — no public version published), Node 24 `node:sqlite` persistence & permissions, loopback HTTP health checks & webhooks (HMAC, retries, byte caps, POST redirect blocking), SSRF/DNS-pinning guards, policy non-bypass, monorepo BFS impact, analytics, schema generation/check, `shipwright_doctor`, spawned STDIO MCP protocol.
+- **Not yet verified live:** Mutating external CLI paths (push, deploy, apply migrations, function deploy, workflow dispatch/cancel, rollback) and live Discord/Slack workspace delivery.
+
+## Bug Fixes & Regressions Resolved
+
+- **Supabase 4-digit sequential migration parsing (post-v0.4.0 live test fix):**
+  - **Bug:** Live `supabase_migration_plan` against `evolvr-preview` (`staging`, `supabase 3.8.0`) reported all 13 local migrations (`0001`–`0013`) as pending and `appliedMigrations: []` even though `db push --dry-run` confirmed only `0013_core_attributes_ledger.sql` was pending.
+  - **Root cause:** `parseMigrationListOutput` and `listLocalMigrationFiles` in `src/integrations/supabase/supabase-client.ts` matched versions with `/^\d{8,14}/`, rejecting 4-digit sequential versions (`0001`–`0013`).
+  - **Fix:** Added shared `MIGRATION_VERSION_EXACT_REGEX` (`^(?:\d{4}|\d{8,14})$`) and `MIGRATION_VERSION_PREFIX_REGEX` (`^(\d{8,14}|\d{4})(?=_|\b|\.sql$)`) via `extractMigrationVersion`, keeping local vs remote version distinction intact so `MigrationService.planMigrations` scopes static SQL security findings strictly to pending migrations.
+  - **Test coverage:** Added regression tests in `tests/unit/parsers.test.ts` (4-digit, 8–14 digit timestamp, remote-only, and invalid-length rows) and `tests/integration/vercel-supabase-integration.test.ts` (`0001`–`0012` applied / only `0013_core_attributes_ledger.sql` pending with findings scoped strictly to `0013`, plus mixed 4-digit + timestamp states).
+- **Supabase CLI 3.8.0 preamble + JSON migration list parsing (second post-v0.4.0 live test fix):**
+  - **Bug:** Live `supabase 3.8.0 migration list --remote=<ref>` emits plain-text preamble lines (`Target: project ...` and `Initialising login role...`) before its JSON payload (`{"migrations":[...],"message":"Migrations listed","target":{...}}`), causing `parseMigrationListOutput` (which previously checked `trimmed.startsWith('[') || trimmed.startsWith('{')`) to skip JSON parsing, fall through to `|` table parsing, and return `[]`.
+  - **Fix:** Added `extractMigrationRows` and `tryParseMigrationJson` in `src/integrations/supabase/supabase-client.ts` (adapting the `vercel-client.ts` extraction approach, plus per-line JSON candidate scanning so noisy preamble lines containing brackets/braces don't block extraction). Validates `local`/`remote` fields with `MIGRATION_VERSION_EXACT_REGEX`, rejects unrelated JSON objects/arrays, safely ignores malformed JSON, and keeps `|`-delimited table parsing as fallback.
+  - **Test coverage:** Added regression tests in `tests/unit/parsers.test.ts` (exact CLI 3.8.0 preamble + JSON payload, noisy preamble JSON, malformed JSON, unrelated informational JSON) and `tests/integration/vercel-supabase-integration.test.ts` (full `0001`–`0013` CLI 3.8.0 preamble + JSON flow verifying `12` applied / `1` pending `0013_core_attributes_ledger.sql` with findings scoped strictly to `0013`).
+- **Supabase CLI 3.8.0 backtick-wrapped Markdown table parsing (third post-v0.4.0 live test fix):**
+  - **Bug:** Under non-agent runtime environments (without `ANTIGRAVITY_AGENT`), `supabase 3.8.0 migration list --remote=<ref>` outputs a pipe-delimited table with Markdown backticks around cell values (`` `0001` | `0001` | `0001` ``) on stdout. Because `parseMigrationListOutput` only trimmed whitespace without stripping enclosing backticks, `MIGRATION_VERSION_EXACT_REGEX` rejected every cell and returned `[]` (`0` applied, `13` pending, `80` findings).
+  - **CLI investigation:** `supabase migration list --help` (v3.8.0) confirms global flags `--output-format <text|json|stream-json>` and `--agent <auto|yes|no>`. Kept existing CLI args unchanged so older CLI versions stay compatible while hardening the table parser itself.
+  - **Fix:** Added `normalizeMigrationTableCell(cell)` in `src/integrations/supabase/supabase-client.ts` to trim whitespace, strip at most one matching pair of enclosing backticks, trim again, preserve empty cells as `""`, leave internal characters untouched, and continue validating strictly with `MIGRATION_VERSION_EXACT_REGEX`.
+  - **Test coverage:** Added unit tests in `tests/unit/parsers.test.ts` (plain, backtick-wrapped, mixed wrapped/unwrapped, padded backticks, empty backtick cell, remote-only, double/unmatched/internal backticks, invalid lengths, informational text) and integration test in `tests/integration/vercel-supabase-integration.test.ts` (exact Antigravity-style CLI 3.8.0 backtick table verifying `13` local, `12` applied, `1` pending `0013_core_attributes_ledger.sql`, **exactly `6` findings** all from `0013`, `hasDestructiveStatements: true`, `dryRunSucceeded: true`).
+
+## v0.4 → v0.5 Transition Decisions (2026-12-29)
+
+- **v0.4 release verdict:** **READY FOR `v0.4.0` RELEASE COMMIT & INITIAL PUBLISH (awaiting authorization)** — see `V0_4_RELEASE_READINESS.md`.
+  - Release-hygiene pass completed: replaced `"docs"` with an explicit public-doc allowlist + `!dist/**/*.map` in `package.json`, added root MIT `LICENSE` (`Copyright (c) 2026 Biswajeet Das`), sanitized/superseded `docs/V0.4_RELEASE_READINESS.md`, updated `README.md` doc links to mark repository-only reports, and confirmed tarball dropped from `311` files (`284.8 kB`) to `160` files (`170.7 kB` packed, `887.1 kB` unpacked, zero `.map`, zero internal docs, zero local paths/secrets).
+  - Read-only npm registry check returned `E404 Not Found` on `https://registry.npmjs.org/shipwright-mcp` for both `@0.4.0` and `versions --json`, confirming no public package exists yet (`0.4.0` is valid for initial release; private-package caveat noted).
+  - Test fixtures anonymized (`abcdefghijklmnopqrst`, `sample-staging`, `sample-cli380`, `sample-backtick`) prior to the v0.4.0 baseline commit. Non-blocking items deferred: add `repository`/`homepage`/`bugs`/`author` to `package.json` once a real remote exists, and unify hardcoded `0.4.0` version strings in v0.5 M1.
+- **v0.5 recommended strategy:** **Strategy A+ (Reliability-First + high-ROI intelligence)** — see `V0_5_ROADMAP.md` (preserved unchanged).
+  - Core: SQLite Schema v2 (`release_plans` + append-only `approval_audit`, `plan_sha256` + hashed approval phrase), `staging` parity in `ship_project`, per-executable env allowlisting (closing Security Audit Residual Risk #2), CLI capability/version probes + anonymized golden fixtures, and read-only interrupted-release reconciliation.
+  - Selective pull-in from Strategy B: cross-layer failure correlation in `deployment_diagnose`, `error_fingerprint` matching, and DORA completion (`mttrMs`, `changeFailureRate`, `leadTimeMs`) in `release_metrics`.
+  - Minimal surface delta: **59 → 60 tools** (`+1` `cancel_release_plan`), **6 → 7 resources** (`+1` `shipwright://projects/{project_id}/plans`), **4 prompts preserved**.
+  - Deferred to v0.6+: cross-project dependency graphs/release waves, extra hosting/DB providers, autonomous rollbacks.
 
 ## Open Blockers / Pending External Work
-- Local Git identity (`user.name`, `user.email`) unset — baseline commit not created.
-- Install/authenticate `gh`, `vercel`, `supabase` CLIs and run `npm run test:live:readonly` against explicitly opted-in non-production targets.
-- No npm publish, GitHub release, or remote push performed (awaiting explicit authorization).
+- Uncommitted working tree (7 modified + 3 untracked files); no Git tags or remotes configured yet.
+- Live mutating CLI paths and live Discord/Slack workspace delivery remain unverified.
+- No npm publish, GitHub release, commit, tag, version bump, or remote push performed (awaiting review and explicit authorization).

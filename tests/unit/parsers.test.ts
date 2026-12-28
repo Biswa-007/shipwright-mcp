@@ -91,6 +91,113 @@ describe('Supabase SQL analysis and migration list parsing', () => {
     expect(parsedJson[0]?.applied).toBe(true);
     expect(parsedJson[1]?.pending).toBe(true);
   });
+
+  it('parses four-digit sequential, timestamp-based, and mixed local/remote migration states', () => {
+    const table = [
+      '   Local          | Remote         | Time (UTC)',
+      '  ----------------|----------------|---------------------',
+      '   0001           | 0001           | 0001',
+      '   0012           | 0012           | 0012',
+      '   0013           |                |',
+      '   20260101       | 20260101       | 2026-01-01',
+      '   20260102000000 |                | 2026-01-02 00:00:00',
+      '                  | 0099           | 0099',
+      '   123456         | 123456         | invalid-length-ignored'
+    ].join('\n');
+
+    expect(parseMigrationListOutput(table)).toEqual([
+      { local: '0001', remote: '0001', applied: true, pending: false },
+      { local: '0012', remote: '0012', applied: true, pending: false },
+      { local: '0013', remote: null, applied: false, pending: true },
+      { local: '20260101', remote: '20260101', applied: true, pending: false },
+      { local: '20260102000000', remote: null, applied: false, pending: true },
+      { local: null, remote: '0099', applied: true, pending: false }
+    ]);
+  });
+
+  it('extracts Supabase CLI 3.8.0 JSON preceded by preamble lines and handles malformed JSON safely', () => {
+    const cli380Payload = JSON.stringify({
+      migrations: [
+        ...Array.from({ length: 12 }, (_, idx) => {
+          const ver = String(idx + 1).padStart(4, '0');
+          return { local: ver, remote: ver, time: ver };
+        }),
+        { local: '0013', remote: '', time: '0013' }
+      ],
+      message: 'Migrations listed',
+      target: {
+        kind: 'linked',
+        project_ref: 'abcdefghijklmnopqrst',
+        project_name: 'sample-staging',
+        environment: 'production'
+      }
+    });
+
+    const withPreamble = [
+      'Target: project sample-staging (abcdefghijklmnopqrst) · production',
+      'Initialising login role...',
+      cli380Payload
+    ].join('\n');
+
+    const parsed = parseMigrationListOutput(withPreamble);
+    expect(parsed).toHaveLength(13);
+    expect(parsed.filter((e) => e.applied)).toHaveLength(12);
+    expect(parsed.filter((e) => e.pending)).toEqual([
+      { local: '0013', remote: null, applied: false, pending: true }
+    ]);
+
+    // Preamble containing unrelated braces/info JSON must not block migration JSON extraction.
+    const noisyPreamble = [
+      '{"status":"connecting"}',
+      '[info] Target: project sample-staging (abcdefghijklmnopqrst)',
+      'Initialising login role...',
+      JSON.stringify({ migrations: [{ local: '20260101000000', remote: '20260101000000' }, { local: '0013', remote: '' }] })
+    ].join('\n');
+    expect(parseMigrationListOutput(noisyPreamble)).toEqual([
+      { local: '20260101000000', remote: '20260101000000', applied: true, pending: false },
+      { local: '0013', remote: null, applied: false, pending: true }
+    ]);
+
+    // Malformed JSON followed by irrelevant text returns empty list without crashing.
+    expect(parseMigrationListOutput('Target: demo\n{malformed json\nSome irrelevant output')).toEqual([]);
+
+    // Arbitrary informational JSON is not treated as migration data.
+    expect(parseMigrationListOutput('{"message":"ok","count":5}')).toEqual([]);
+    expect(parseMigrationListOutput('[{"foo":"bar"}]')).toEqual([]);
+    expect(parseMigrationListOutput('Target: demo\nJust informational text')).toEqual([]);
+  });
+
+  it('normalizes backtick-wrapped, plain, and mixed pipe-delimited migration cells safely', () => {
+    const table = [
+      '',
+      '   Local            | Remote           | Time (UTC) ',
+      '  ------------------|------------------|------------',
+      '   `0001`           | `0001`           | `0001`     ',
+      '   ` 0002 `         | `0002`           | `0002`     ',
+      '   `0012`           | 0012             | `0012`     ',
+      '   0013             | ` `              | `0013`     ',
+      '   `0014`           |                  | `0014`     ',
+      '   `20260101`       | `20260101`       | `2026-01-01`',
+      '   `20260102000000` |                  | `2026-01-02`',
+      '                    | `0099`           | `0099`     ',
+      '   ``0015``         | ``0015``         | double-backtick-invalid',
+      '   `0016            | 0016`            | unmatched-backtick-invalid',
+      '   `00`17`          | `00`17`          | internal-backtick-invalid',
+      '   `123456`         | `123456`         | invalid-length',
+      '   `info text`      | `not a version`  | ignored'
+    ].join('\n');
+
+    expect(parseMigrationListOutput(table)).toEqual([
+      { local: '0001', remote: '0001', applied: true, pending: false },
+      { local: '0002', remote: '0002', applied: true, pending: false },
+      { local: '0012', remote: '0012', applied: true, pending: false },
+      { local: '0013', remote: null, applied: false, pending: true },
+      { local: '0014', remote: null, applied: false, pending: true },
+      { local: '20260101', remote: '20260101', applied: true, pending: false },
+      { local: '20260102000000', remote: null, applied: false, pending: true },
+      { local: null, remote: '0099', applied: true, pending: false }
+    ]);
+  });
 });
 
 describe('Vercel state normalization', () => {

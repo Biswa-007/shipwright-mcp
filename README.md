@@ -102,11 +102,9 @@ Copy [examples/shipwright.config.example.json](examples/shipwright.config.exampl
 ## Documentation
 
 - [CHANGELOG.md](CHANGELOG.md) — v0.1.0 through v0.4.0 release history
-- [docs/V0.4_RELEASE_READINESS.md](docs/V0.4_RELEASE_READINESS.md) — v0.4.0 readiness report & live verification matrix
-- [docs/SECURITY_AUDIT_V0.4.md](docs/SECURITY_AUDIT_V0.4.md) — adversarial security audit findings & fixes
 - [docs/schemas/shipwright.config.schema.json](docs/schemas/shipwright.config.schema.json) — generated JSON Schema (draft-2020-12)
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — layered architecture, SQLite storage, policy/profile/rollback flows
 - [docs/SECURITY.md](docs/SECURITY.md) — execution restrictions, SSRF guard, SQLite permissions, approval & policy model
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — global/project schema including GitHub, health checks, monorepo, policies, profiles
 - [docs/PROVIDERS.md](docs/PROVIDERS.md) — provider adapter interfaces and how to extend Shipwright
-- [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md) — persistent architectural memory and verification status
+- Repository-only reports (not included in npm package): [V0_4_RELEASE_READINESS.md](V0_4_RELEASE_READINESS.md), [docs/SECURITY_AUDIT_V0.4.md](docs/SECURITY_AUDIT_V0.4.md), [PROJECT_CONTEXT.md](PROJECT_CONTEXT.md)

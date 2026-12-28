@@ -71,45 +71,109 @@ export function analyzeMigrationSql(filename: string, sql: string): MigrationFin
   return findings;
 }
 
+const MIGRATION_VERSION_EXACT_REGEX = /^(?:\d{4}|\d{8,14})$/;
+const MIGRATION_VERSION_PREFIX_REGEX = /^(\d{8,14}|\d{4})(?=_|\b|\.sql$)/;
+
+function extractMigrationVersion(filename: string): string {
+  const match = MIGRATION_VERSION_PREFIX_REGEX.exec(filename);
+  return match?.[1] ?? filename;
+}
+
+function extractMigrationRows(parsed: unknown): unknown[] | null {
+  if (Array.isArray(parsed)) {
+    return parsed;
+  }
+  if (
+    parsed !== null &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as Record<string, unknown>).migrations)
+  ) {
+    return (parsed as Record<string, unknown>).migrations as unknown[];
+  }
+  return null;
+}
+
+function tryParseMigrationJson(trimmed: string): unknown[] | null {
+  const candidates: string[] = [trimmed];
+
+  // Scan individual lines so CLI preamble lines (even containing brackets/braces) don't block JSON extraction.
+  for (const line of trimmed.split(/\r?\n/)) {
+    const candidate = line.trim();
+    if (candidate.startsWith('{') || candidate.startsWith('[')) {
+      candidates.push(candidate);
+    }
+  }
+
+  // Fallback for multi-line JSON objects/arrays preceded by plain-text output (adapted from vercel-client.ts).
+  const objStart = trimmed.indexOf('{');
+  const objEnd = trimmed.lastIndexOf('}');
+  if (objStart >= 0 && objEnd > objStart) {
+    candidates.push(trimmed.slice(objStart, objEnd + 1));
+  }
+  const arrStart = trimmed.indexOf('[');
+  const arrEnd = trimmed.lastIndexOf(']');
+  if (arrStart >= 0 && arrEnd > arrStart) {
+    candidates.push(trimmed.slice(arrStart, arrEnd + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      const rows = extractMigrationRows(parsed);
+      if (rows !== null) {
+        return rows;
+      }
+    } catch {
+      // Try next candidate safely.
+    }
+  }
+
+  return null;
+}
+
+function normalizeMigrationTableCell(cell: string): string {
+  const trimmed = cell.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('`') && trimmed.endsWith('`')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntry[] {
   const trimmed = raw.trim();
   if (!trimmed) {
     return [];
   }
 
-  // Try JSON format first if CLI supports it.
-  if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      const rows = Array.isArray(parsed)
-        ? parsed
-        : (parsed as Record<string, unknown>)?.migrations && Array.isArray((parsed as Record<string, unknown>).migrations)
-          ? ((parsed as Record<string, unknown>).migrations as unknown[])
-          : [];
-      return rows
-        .filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object')
-        .map((r) => {
-          const local = typeof r.local === 'string' && r.local.length > 0 ? r.local : null;
-          const remote = typeof r.remote === 'string' && r.remote.length > 0 ? r.remote : null;
-          return {
-            local,
-            remote,
-            applied: Boolean(remote),
-            pending: Boolean(local && !remote)
-          };
-        });
-    } catch {
-      // Fall through to table parsing.
-    }
+  const jsonRows = tryParseMigrationJson(trimmed);
+  if (jsonRows !== null) {
+    return jsonRows
+      .filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object' && !Array.isArray(r))
+      .map((r) => {
+        const rawLocal = typeof r.local === 'string' ? r.local.trim() : '';
+        const rawRemote = typeof r.remote === 'string' ? r.remote.trim() : '';
+        const local = rawLocal.length > 0 && MIGRATION_VERSION_EXACT_REGEX.test(rawLocal) ? rawLocal : null;
+        const remote = rawRemote.length > 0 && MIGRATION_VERSION_EXACT_REGEX.test(rawRemote) ? rawRemote : null;
+        return {
+          local,
+          remote,
+          applied: Boolean(remote),
+          pending: Boolean(local && !remote)
+        };
+      })
+      .filter((entry) => entry.local !== null || entry.remote !== null);
   }
 
   const entries: SupabaseMigrationListEntry[] = [];
   for (const line of raw.split(/\r?\n/)) {
-    // Table format: "  20240101000000 | 20240101000000 | 2024-01-01 ..."
+    // Table format: "  20240101000000 | 20240101000000 | 2024-01-01 ..." or "  0001 | 0001 | 0001"
     if (!line.includes('|')) {
       continue;
     }
-    const cols = line.split('|').map((c) => c.trim());
+    const cols = line.split('|').map(normalizeMigrationTableCell);
     if (cols.length < 2) {
       continue;
     }
@@ -118,8 +182,8 @@ export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntr
     if (/^local$/i.test(localCol) || /^-+$/.test(localCol)) {
       continue;
     }
-    const local = /^\d{8,14}$/.test(localCol) ? localCol : null;
-    const remote = /^\d{8,14}$/.test(remoteCol) ? remoteCol : null;
+    const local = MIGRATION_VERSION_EXACT_REGEX.test(localCol) ? localCol : null;
+    const remote = MIGRATION_VERSION_EXACT_REGEX.test(remoteCol) ? remoteCol : null;
     if (!local && !remote) {
       continue;
     }
@@ -209,8 +273,7 @@ export class SupabaseClient {
 
     for (const filename of sqlFiles) {
       const filePath = path.join(migrationsDir, filename);
-      const versionMatch = /^(\d{8,14})/.exec(filename);
-      const version = versionMatch?.[1] ?? filename;
+      const version = extractMigrationVersion(filename);
       const sql = await fs.readFile(filePath, 'utf8');
       const findings = analyzeMigrationSql(filename, sql);
       results.push({

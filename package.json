@@ -23,10 +23,16 @@
   },
   "files": [
     "dist",
+    "!dist/**/*.map",
     "examples",
-    "docs",
+    "docs/ARCHITECTURE.md",
+    "docs/CONFIGURATION.md",
+    "docs/PROVIDERS.md",
+    "docs/SECURITY.md",
+    "docs/schemas/shipwright.config.schema.json",
     "README.md",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "LICENSE"
   ],
   "engines": {
     "node": ">=22.5.0"
