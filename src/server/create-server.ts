@@ -52,7 +52,7 @@ import { registerAllPrompts } from './register-prompts.js';
 import { registerAllResources } from './register-resources.js';
 import { registerAllTools, type ShipwrightServices } from './register-tools.js';
 
-export const SHIPWRIGHT_VERSION = '0.5.0';
+export const SHIPWRIGHT_VERSION = '0.6.0';
 
 export interface ShipwrightProviders {
   sourceControl: SourceControlProvider;

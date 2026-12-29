@@ -1,4 +1,4 @@
-# Shipwright Provider Adapter Architecture (`v0.5.0`)
+# Shipwright Provider Adapter Architecture (`v0.6.0`)
 
 Shipwright isolates external infrastructure integrations behind lightweight TypeScript interfaces in `src/providers/types.ts` so hosting, source-control, database, health-check, and notification adapters can evolve without rewriting release orchestration.
 

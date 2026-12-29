@@ -1,4 +1,4 @@
-# Shipwright Architecture (`v0.5.0`)
+# Shipwright Architecture (`v0.6.0`)
 
 Shipwright is a multi-project, STDIO-based Model Context Protocol (MCP) developer operations platform built on Node.js 24, strict TypeScript, Zod v4, `@modelcontextprotocol/server@2.6.0`, and built-in `node:sqlite`.
 

@@ -1,6 +1,6 @@
 # Shipwright MCP
 
-**Shipwright MCP** (`shipwright-mcp@0.5.0`) is a local-first, project-aware Model Context Protocol (MCP) server for release engineering and developer operations. Running over STDIO alongside your coding agent, it connects native local CLIs (`git`, `gh`, `vercel`, `supabase`) and a local SQLite database (`node:sqlite`) behind structured planning, policy checks, human-approval gates, and audit logging.
+**Shipwright MCP** (`shipwright-mcp@0.6.0`) is a local-first, project-aware Model Context Protocol (MCP) server for release engineering and developer operations. Running over STDIO alongside your coding agent, it connects native local CLIs (`git`, `gh`, `vercel`, `supabase`) and a local SQLite database (`node:sqlite`) behind structured planning, policy checks, human-approval gates, and audit logging.
 
 Shipwright is **not** a hosted cloud service and **not** an autonomous deployment bot. It runs on your machine using your configured repositories and local CLI authentication, and mutating release actions require explicit planning and human approval.
 
@@ -142,7 +142,7 @@ src/core/     command-runner, cli-capabilities, parser-telemetry, error-fingerpr
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for subsystem details.
 
-## Key Capabilities (v0.5.0)
+## Key Capabilities (v0.6.0)
 
 - **Unified CLI & guided onboarding:** Single `shipwright-mcp` executable combining the STDIO MCP server with `setup`, `init`, `doctor [--json]`, `config validate|show`, `project list|add|remove`, and `mcp-config list|show|install` (Claude Desktop, Cursor, VS Code, Windsurf with backup & JSONC-safe fallback).
 - **Automated distribution & CI/CD:** GitHub Actions CI (`ci.yml`), tag-triggered GitHub Releases (`release.yml`), npm Trusted Publishing via OIDC (`publish.yml`, zero static tokens), isolated `--omit=dev` tarball consumer smoke testing (`npm run test:package`), and one-command maintainer releases (`npm run release`).

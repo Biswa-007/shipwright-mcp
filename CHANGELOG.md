@@ -2,7 +2,7 @@
 
 All notable changes to **Shipwright MCP** are documented in this file.
 
-## [Unreleased]
+## [0.6.0] — 2026-12-29
 
 ### Added
 - **Unified `shipwright-mcp` CLI (`src/cli/main.ts`):** Preserves default STDIO MCP server execution with zero `stdout` pollution while adding `serve`, `--help`, `--version`, `setup`, `init`, `doctor [--json]`, `config validate|show`, `project list|add|remove`, and `mcp-config list|show|install`.

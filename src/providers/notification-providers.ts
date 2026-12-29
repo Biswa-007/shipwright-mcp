@@ -14,7 +14,7 @@ export const DEFAULT_MAX_RESPONSE_BYTES = 16_384;
 export const DEFAULT_DEDUPE_CACHE_SIZE = 500;
 export const DEFAULT_RETRY_DELAY_MS = 250;
 const MAX_RETRY_DELAY_MS = 5_000;
-const USER_AGENT = 'shipwright-mcp/0.5.0';
+const USER_AGENT = 'shipwright-mcp/0.6.0';
 
 export const OFFICIAL_DISCORD_HOSTS = [
   'discord.com',

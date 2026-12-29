@@ -1,4 +1,4 @@
-# Shipwright Configuration Reference (`v0.5.0`)
+# Shipwright Configuration Reference (`v0.6.0`)
 
 Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLite state directory. All v0.1.0 configs remain fully compatible — every v0.2.0–v0.5.0 section is optional. The generated draft-2020-12 JSON Schema lives at [schemas/shipwright.config.schema.json](schemas/shipwright.config.schema.json).
 

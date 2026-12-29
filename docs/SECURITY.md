@@ -1,4 +1,4 @@
-# Shipwright Security Model (`v0.5.0`)
+# Shipwright Security Model (`v0.6.0`)
 
 Shipwright can modify remote Git repositories, open pull requests, trigger deployments, roll back deployments, and apply database migrations. Every layer fails closed by default.
 
