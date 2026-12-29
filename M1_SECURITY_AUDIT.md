@@ -1,9 +1,11 @@
 # Shipwright v0.5 M1 — Security Audit
 ## Command Execution, Credential Isolation & Filesystem Access
 
+> **Historical record:** This audit captured the **v0.5 M1** security posture on `2026-12-29` (prior to M1 hardening remediation and subsequent M2–M5 work). Original findings are preserved intact; see Section 15 for M1 remediation status and [docs/SECURITY.md](docs/SECURITY.md) for current `v0.5.0` guarantees and residual risks. Machine-specific username/home paths are generalized as `<user>` / `/home/<user>`.
+
 **Audit Date:** 2026-12-29  
 **Branch / HEAD:** `feat/v0.5-m1-reliability-foundation` @ `e55bd2b83c032eaac601759f114b4391f2d3a491` (with uncommitted M1 diff)  
-**Scope:** Historical read-only audit record (original findings preserved below; remediation status appended in [Section 15](#15-remediation-status-m1-security-hardening-pass)).  
+**Scope:** Historical read-only audit record (original findings preserved below; remediation status appended in [Section 15](#15-remediation-status-m1-security-hardening-pass--2026-12-29)).  
 **Host Environment:** Ubuntu `24.04.5 LTS (Noble Numbat)`, kernel `7.0.0-44-generic`, Node.js `v24.22.2`.
 
 ---
@@ -16,10 +18,10 @@
 
 M1's `SafeCommandRunner` environment allowlist meaningfully improves defense-in-depth against **accidental environment-variable leakage** across `check`, `git`, `gh`, `vercel`, and `supabase`. However, **it is NOT a credential-isolation or filesystem-isolation boundary** against malicious or compromised project code:
 
-1. **On this host, real CLI credentials are stored in files, agents, and OS keyrings — NOT in environment variables.** `GH_TOKEN`, `GITHUB_TOKEN`, `VERCEL_TOKEN`, `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, and `DATABASE_URL` are all `UNSET`, while `~/.config/gh/hosts.yml` (`0600`), `~/.local/share/com.vercel.cli/auth.json` (`0600`), `~/.ssh` (`0700`), `~/.gnupg` (`0700`), `~/.config/shipwright/config.json` (`0600`), and `~/.local/state/shipwright/shipwright.db` (`0600`) all exist and are owned by the same OS user (`biswa`) that executes untrusted checks.
+1. **On this host, real CLI credentials are stored in files, agents, and OS keyrings — NOT in environment variables.** `GH_TOKEN`, `GITHUB_TOKEN`, `VERCEL_TOKEN`, `SUPABASE_ACCESS_TOKEN`, `SUPABASE_DB_PASSWORD`, and `DATABASE_URL` are all `UNSET`, while `~/.config/gh/hosts.yml` (`0600`), `~/.local/share/com.vercel.cli/auth.json` (`0600`), `~/.ssh` (`0700`), `~/.gnupg` (`0700`), `~/.config/shipwright/config.json` (`0600`), and `~/.local/state/shipwright/shipwright.db` (`0600`) all exist and are owned by the same OS user (`<user>`) that executes untrusted checks.
 2. **`SSH_AUTH_SOCK` IS explicitly inherited by `check` subprocesses** (`src/core/command-runner.ts:116–117`), and is `SET` on this host — giving any untrusted check direct access to live SSH agent signing without reading a single file.
 3. **Repository-controlled Git hooks / config execute unsandboxed** because `GitClient.exec` (`src/integrations/git/git-client.ts:211–221`) does not neutralize `core.hooksPath`, `core.fsmonitor`, `core.pager`, or `credential.helper`.
-4. **Several concrete hardening gaps exist inside `buildChildEnv`, `CheckConfigSchema`, `ChecksService`, `secret-redactor`, and timeout process killing** (detailed in [Section 10](#10-ranked-security-findings)).
+4. **Several concrete hardening gaps exist inside `buildChildEnv`, `CheckConfigSchema`, `ChecksService`, `secret-redactor`, and timeout process killing** (detailed in [Section 9](#9-ranked-security-findings)).
 
 ### Capability Classification (Strict Truth Table)
 
@@ -105,12 +107,12 @@ M1's `SafeCommandRunner` environment allowlist meaningfully improves defense-in-
 
 | Threat | Classification | Severity | Exploitability | Attack Path & Evidence | Mitigation |
 |---|---|---|---|---|---|
-| **A. Malicious project dependency** (install/test/build hook reading parent env vs files/agent) | **PARTIALLY MITIGATED** | **High** | Easy | Env tokens (`GH_TOKEN`, `VERCEL_TOKEN`, `SUPABASE_ACCESS_TOKEN`, notification secrets) are blocked (`command-runner.ts:218–230`). **However**, the script runs as `biswa` with `HOME=/home/biswa` and `SSH_AUTH_SOCK=SET`, so it can read `~/.config/gh/hosts.yml`, `~/.local/share/com.vercel.cli/auth.json`, `~/.ssh/*`, `~/.config/shipwright/config.json`, `shipwright.db`, and query the SSH agent. | OS-level sandbox (Option D) for untrusted code; drop `SSH_AUTH_SOCK` from `check` immediately. |
+| **A. Malicious project dependency** (install/test/build hook reading parent env vs files/agent) | **PARTIALLY MITIGATED** | **High** | Easy | Env tokens (`GH_TOKEN`, `VERCEL_TOKEN`, `SUPABASE_ACCESS_TOKEN`, notification secrets) are blocked (`command-runner.ts:218–230`). **However**, the script runs as `<user>` with `HOME=/home/<user>` and `SSH_AUTH_SOCK=SET`, so it can read `~/.config/gh/hosts.yml`, `~/.local/share/com.vercel.cli/auth.json`, `~/.ssh/*`, `~/.config/shipwright/config.json`, `shipwright.db`, and query the SSH agent. | OS-level sandbox (Option D) for untrusted code; drop `SSH_AUTH_SOCK` from `check` immediately. |
 | **B. Malicious `package.json` script** (`pretest`, `test`, `posttest`, `prebuild`, `build`, `prepare`) | **PARTIALLY MITIGATED** | **High** | Easy | Identical execution boundary to Threat A inside `ChecksService.runChecks` (`checks-service.ts:86`) and Vercel CLI build steps. Also, timeout kills only the direct `npm` PID (`command-runner.ts:342,345`), letting background grandchildren exfiltrate asynchronously. | Strip `SSH_AUTH_SOCK`, kill process groups (`detached: true` + `process.kill(-pid)`), isolate HOME/XDG + OS sandbox for checks. |
 | **C. Malicious local repository** (malicious executable, check script, symlink to sensitive file, parent-dir read, `.env` read, Git hooks/config) | **NOT MITIGATED** | **High** | Easy | (1) `path-validator.ts` checks only Shipwright's own `git_stage` / `check.cwd` inputs, not syscalls inside a running check script — a script reads `../`, `.env*`, or symlink targets freely. (2) `ChecksService` adds arbitrary `check.executable` to `allowedExecutables` (`checks-service.ts:71–74`). (3) `GitClient.exec` (`git-client.ts:211–221`) runs `git` without disabling `core.hooksPath`, `core.fsmonitor`, `core.pager`, `diff.external`, or `credential.helper` — even read-only `git status` executes `core.fsmonitor`! | Harden `GitClient.exec` with `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c diff.external=` (where compatible); restrict `check.executable` policy; OS sandbox for checks. |
 | **D. Malicious configuration** (`envAllowlist` smuggling secret names, wildcards, casing, duplicates, malformed names) | **PARTIAL** | **Medium** | Moderate | Zod schema (`schema.ts:44–58`) enforces `SAFE_ENV_VAR_NAME_REGEX` (`/^[A-Z_][A-Z0-9_]*$/` — blocks wildcards and lowercase), and rejects `isAlwaysDeniedEnvKey \|\| isPrivilegedCredentialEnvKey`. **Gaps:** (1) allows secret-bearing names not matching the narrow regex (`PROD_DATABASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_ACCESS_KEY_ID`, `REDIS_URL`, `PGPASSFILE`, `SECRET_KEY_BASE`, `MY_WEBHOOK`, `SENTRY_DSN`); (2) allows duplicate entries; (3) runtime `buildChildEnv` skips `SAFE_ENV_VAR_NAME_REGEX` when called directly; (4) copies values without inspecting value patterns (e.g., URLs with embedded credentials). | Broaden `isPrivilegedCredentialEnvKey` deny patterns, validate env var name regex inside `buildChildEnv`, reject duplicates, consider value-pattern check or explicit warning. |
 | **E. Compromised integration workflow** (cross-CLI / later-step / log leakage) | **PARTIALLY MITIGATED** | **Medium** | Moderate | Env tokens do not cross between `gh`, `vercel`, `supabase`, `git`, and `check`. **However:** (1) `scripts/live-integration-test.mjs:270–275` spreads full `process.env`; (2) all CLIs share `$HOME` credential files and `SSH_AUTH_SOCK`; (3) `NODE_OPTIONS` / `NPM_CONFIG_USERCONFIG` cross all profiles; (4) `redactValue` skips non-string values under secret keys (`secret-redactor.ts:104–105`). | Route `live-integration-test.mjs` through `buildChildEnv`, strip `SSH_AUTH_SOCK`/`NODE_OPTIONS` from non-required profiles, fix `redactValue` recursion. |
-| **F. Local privilege boundary** (same OS user `biswa`) | **NOT MITIGATED** | **High** | Easy | Environment filtering is NOT an OS security boundary. Running under UID `biswa` grants full read/write access to every file owned by `biswa` (mode `0600`/`0700` protects only *other* OS users, not child processes of `biswa`). | Require separate unprivileged OS user or namespace/mount sandbox (Option D) to make a real boundary claim. |
+| **F. Local privilege boundary** (same OS user `<user>`) | **NOT MITIGATED** | **High** | Easy | Environment filtering is NOT an OS security boundary. Running under UID `<user>` grants full read/write access to every file owned by `<user>` (mode `0600`/`0700` protects only *other* OS users, not child processes of `<user>`). | Require separate unprivileged OS user or namespace/mount sandbox (Option D) to make a real boundary claim. |
 
 ---
 
@@ -122,25 +124,25 @@ M1's `SafeCommandRunner` environment allowlist meaningfully improves defense-in-
 
 | Tool | Documented / Observed Location | Metadata | Accessible to `check` Subprocess? |
 |---|---|---|---|
-| GitHub CLI (`gh`) | `~/.config/gh/hosts.yml` (and `config.yml`) | `-rw------- biswa:biswa` (regular file) | **YES** (readable & writable by UID `biswa`) |
-| Vercel CLI (`vercel`) | `~/.local/share/com.vercel.cli/auth.json` (plus `config.json`, `env`, `telemetry-session.json`) | `-rw------- biswa:biswa` (regular file) | **YES** (readable & writable by UID `biswa`) |
-| Supabase CLI (`supabase`) | `~/.supabase/` (`bin`, `cli-latest`, `telemetry.json`); OS keyring (`DBUS_SESSION_BUS_ADDRESS=SET`) or `~/.supabase/access-token` | `drwxrwxr-x biswa:biswa` (dir); `telemetry.json` `-rw-------` | **YES** (dir + OS keyring socket under `/run/user/<uid>/` accessible as UID `biswa`) |
+| GitHub CLI (`gh`) | `~/.config/gh/hosts.yml` (and `config.yml`) | `-rw------- <user>:<user>` (regular file) | **YES** (readable & writable by UID `<user>`) |
+| Vercel CLI (`vercel`) | `~/.local/share/com.vercel.cli/auth.json` (plus `config.json`, `env`, `telemetry-session.json`) | `-rw------- <user>:<user>` (regular file) | **YES** (readable & writable by UID `<user>`) |
+| Supabase CLI (`supabase`) | `~/.supabase/` (`bin`, `cli-latest`, `telemetry.json`); OS keyring (`DBUS_SESSION_BUS_ADDRESS=SET`) or `~/.supabase/access-token` | `drwxrwxr-x <user>:<user>` (dir); `telemetry.json` `-rw-------` | **YES** (dir + OS keyring socket under `/run/user/<uid>/` accessible as UID `<user>`) |
 | Git credential helpers | `~/.gitconfig`, `~/.git-credentials` | Currently `MISSING` on this host | N/A here; **YES** if configured later on another machine |
-| SSH | `~/.ssh/` + `SSH_AUTH_SOCK` | `drwx------ biswa:biswa`; `SSH_AUTH_SOCK=SET` | **YES** (both private keys on disk and live agent socket!) |
-| GPG | `~/.gnupg/` + `GPG_AGENT_INFO` | `drwx------ biswa:biswa`; `GPG_AGENT_INFO=SET` | **YES** (files on disk; agent socket under `XDG_RUNTIME_DIR`) |
-| Shipwright Config & State | `~/.config/shipwright/config.json`, `~/.local/state/shipwright/shipwright.db` | `-rw------- biswa:biswa` (both) | **YES** (a malicious check can inspect registered project paths, targets, policies, and **tamper with SQLite release history**!) |
+| SSH | `~/.ssh/` + `SSH_AUTH_SOCK` | `drwx------ <user>:<user>`; `SSH_AUTH_SOCK=SET` | **YES** (both private keys on disk and live agent socket!) |
+| GPG | `~/.gnupg/` + `GPG_AGENT_INFO` | `drwx------ <user>:<user>`; `GPG_AGENT_INFO=SET` | **YES** (files on disk; agent socket under `XDG_RUNTIME_DIR`) |
+| Shipwright Config & State | `~/.config/shipwright/config.json`, `~/.local/state/shipwright/shipwright.db` | `-rw------- <user>:<user>` (both) | **YES** (a malicious check can inspect registered project paths, targets, policies, and **tamper with SQLite release history**!) |
 
 ### B. SSH, Agent & Credential Helper Access
 
 - **`SSH_AUTH_SOCK`** is explicitly included in `RUNTIME_SAFE_ENV_EXACT` (`src/core/command-runner.ts:116`), and is `SET` on this host. A check subprocess can invoke the SSH agent directly for authentication/signing even without reading `~/.ssh/id_*`.
-- **`GPG_AGENT_INFO`**, **`DBUS_SESSION_BUS_ADDRESS`**, and **`XDG_RUNTIME_DIR`** are NOT in `RUNTIME_SAFE_ENV_EXACT` (good — stripped from `childEnv`), **however** because the subprocess runs as `biswa`, standard Unix socket paths (e.g., `/run/user/<uid>/bus`, `/run/user/<uid>/gnupg/S.gpg-agent`) remain directly discoverable and connectable without env vars.
+- **`GPG_AGENT_INFO`**, **`DBUS_SESSION_BUS_ADDRESS`**, and **`XDG_RUNTIME_DIR`** are NOT in `RUNTIME_SAFE_ENV_EXACT` (good — stripped from `childEnv`), **however** because the subprocess runs as `<user>`, standard Unix socket paths (e.g., `/run/user/<uid>/bus`, `/run/user/<uid>/gnupg/S.gpg-agent`) remain directly discoverable and connectable without env vars.
 - **Distinction:** Access to a key file allows exfiltration; access to an agent socket or Git credential helper grants **live signing/authentication capability** for the duration of the process (and for any surviving detached grandchild).
 
 ### C. `HOME` and `XDG_*` Inheritance
 
 - `HOME`, `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME`, and `XDG_STATE_HOME` are all in `RUNTIME_SAFE_ENV_EXACT` (`command-runner.ts:69,78–81`).
 - **Consequences:** Even without reading env vars, any check process can use `HOME` (or `os.homedir()` / `getpwuid`) to discover and read/modify `gh`, `vercel`, `supabase`, `ssh`, `gnupg`, `.npmrc`, other registered projects, and Shipwright's own `config.json` and `shipwright.db`.
-- Changing `HOME`/`XDG_*` alone only stops *accidental/cooperative* CLI discovery — it does **not** stop deliberate access to `/home/biswa/...` or `getpwuid` under the same OS user.
+- Changing `HOME`/`XDG_*` alone only stops *accidental/cooperative* CLI discovery — it does **not** stop deliberate access to `/home/<user>/...` or `getpwuid` under the same OS user.
 
 ### D. Project-Local Secrets
 
@@ -163,7 +165,7 @@ Git ignore rules provide **zero** access control. Any check process running insi
 | `~/.ssh/` & `~/.gnupg/` | Mode `0700` (other users only) | **Full read/write** (same UID) |
 | `~/.config/shipwright/config.json` & `shipwright.db` | Mode `0600` (other users only) | **Full read/write** (can tamper release history!) |
 | Project `.env.local` / ignored secrets | Git-ignored only (no sandbox) | **Full read/write** |
-| Other directories outside `repoRoot` | None (cwd check only) | **Full read/write** within UID `biswa` permissions |
+| Other directories outside `repoRoot` | None (cwd check only) | **Full read/write** within UID `<user>` permissions |
 
 ---
 
@@ -209,7 +211,7 @@ Git ignore rules provide **zero** access control. Any check process running insi
 | Criterion | Option A: Current Env-Only | Option B: Temp `HOME` + `XDG_*` | Option C: Restricted `check` Profile (Portable) | Option D: OS-Level Sandbox (`bwrap` / separate UID) |
 |---|---|---|---|---|
 | Environment isolation | Partial (M1 gaps: `SSH_AUTH_SOCK`, `NODE_OPTIONS`, `npm_config_*`, regex) | Partial+ | **Strong** (drops `SSH_AUTH_SOCK`, `NODE_OPTIONS`, tight regex, process-group kill) | **Strong** |
-| Credential file protection | None | Accidental only (deliberate `/home/biswa/...` still works!) | Accidental only | **Strong** (mount namespace hides `$HOME`, `~/.config/gh`, `shipwright.db`, etc.) |
+| Credential file protection | None | Accidental only (deliberate `/home/<user>/...` still works!) | Accidental only | **Strong** (mount namespace hides `$HOME`, `~/.config/gh`, `shipwright.db`, etc.) |
 | SSH agent protection | None (`SSH_AUTH_SOCK` inherited!) | None if `SSH_AUTH_SOCK` inherited | Blocks env var (direct socket path still accessible under same UID) | **Strong** (unmounted `/run/user`) |
 | Project-local `.env` protection | None | None | None | **Strong** (with tmpfs/ro-mask overlays for `.env*`, `.npmrc`) |
 | Filesystem restrictions | None | None | None | **Strong** (ro system libs, rw repo + temp only) |
@@ -225,7 +227,7 @@ Git ignore rules provide **zero** access control. Any check process running insi
 - Kernel sysctls: `kernel.unprivileged_userns_clone = 1`, **`kernel.apparmor_restrict_unprivileged_userns = 1`**.
 - AppArmor profiles: **no `/etc/apparmor.d/*bwrap*` profile exists**. Consequently, unprivileged `bwrap` is expected to fail on this Ubuntu 24.04 host unless an administrator installs an AppArmor profile (marked **UNVERIFIED** live; not executed against untrusted code).
 
-**Why Option B alone is NOT a real security boundary:** A temporary `HOME` still executes as UID `biswa`; any malicious script can hardcode `/home/biswa/.config/gh/hosts.yml`, call `os.userInfo()`, or open `/run/user/<uid>/bus` directly. Option B only prevents *cooperative* tooling from accidentally reading user config — still helpful for hygiene/reproducibility, never a claim of malicious-code containment.
+**Why Option B alone is NOT a real security boundary:** A temporary `HOME` still executes as UID `<user>`; any malicious script can hardcode `/home/<user>/.config/gh/hosts.yml`, call `os.userInfo()`, or open `/run/user/<uid>/bus` directly. Option B only prevents *cooperative* tooling from accidentally reading user config — still helpful for hygiene/reproducibility, never a claim of malicious-code containment.
 
 ---
 
@@ -260,9 +262,9 @@ Existing M1 tests (`tests/unit/m1-env-isolation-staging.test.ts`, 7 tests) **pro
 
 | ID | Title | Severity | Exploitability | Impact | Blocks M1 Commit? |
 |---|---|---|---|---|---|
-| **M1-S01** | No OS/filesystem boundary: untrusted checks share UID `biswa`, `HOME`, CLI credential files (`gh`, `vercel`, `supabase`, `ssh`, `gnupg`), project `.env*`, and Shipwright `config.json`/`shipwright.db`. | **High** | Easy | Full account takeover of GitHub, Vercel, Supabase, SSH, and tampering of Shipwright state by any malicious dependency or check script. | **No if docs are honest** (out of scope for env-only M1; **must not** be claimed as sandboxed!). **Yes** for any claim of untrusted-code isolation. |
+| **M1-S01** | No OS/filesystem boundary: untrusted checks share UID `<user>`, `HOME`, CLI credential files (`gh`, `vercel`, `supabase`, `ssh`, `gnupg`), project `.env*`, and Shipwright `config.json`/`shipwright.db`. | **High** | Easy | Full account takeover of GitHub, Vercel, Supabase, SSH, and tampering of Shipwright state by any malicious dependency or check script. | **No if docs are honest** (out of scope for env-only M1; **must not** be claimed as sandboxed!). **Yes** for any claim of untrusted-code isolation. |
 | **M1-S02** | `SSH_AUTH_SOCK` and `SSH_AGENT_PID` explicitly inherited by `check` (and all non-Git CLI) subprocesses (`command-runner.ts:116–117`). | **High** | Easy | Any check script can perform live SSH signing/auth against private Git remotes/hosts (verified `SSH_AUTH_SOCK=SET`). | **YES — easy, low-risk fix before committing M1.** |
-| **M1-S03** | `GitClient.exec` does not disable repo-local `core.fsmonitor`, `core.hooksPath`, `core.pager`, or `diff.external` (`git-client.ts:211–221`). | **High** | Easy (if opening untrusted repo) | Even read-only `git status` executes attacker-controlled `.git/config` `core.fsmonitor` as UID `biswa`. | **Recommended before M1 commit** (or immediately in M1-hardening patch). |
+| **M1-S03** | `GitClient.exec` does not disable repo-local `core.fsmonitor`, `core.hooksPath`, `core.pager`, or `diff.external` (`git-client.ts:211–221`). | **High** | Easy (if opening untrusted repo) | Even read-only `git status` executes attacker-controlled `.git/config` `core.fsmonitor` as UID `<user>`. | **Recommended before M1 commit** (or immediately in M1-hardening patch). |
 | **M1-S04** | `isPrivilegedCredentialEnvKey` misses common secret/connection env names (`command-runner.ts:62–65`). | **Medium** | Moderate | Users can accidentally allowlist `PROD_DATABASE_URL`, `GOOGLE_APPLICATION_CREDENTIALS`, `AWS_ACCESS_KEY_ID`, `REDIS_URL`, `PGPASSFILE`, `SECRET_KEY_BASE`, `MY_WEBHOOK`, `SENTRY_DSN`, etc. | **YES — small, crisp regex hardening.** |
 | **M1-S05** | Over-broad runtime allowlist entries for `check`: `NODE_OPTIONS`, `SHELL`, `EDITOR`, `PAGER`, `NPM_CONFIG_USERCONFIG`, and wildcard `npm_config_*` (`command-runner.ts:89–96,189–199`). | **Medium** | Moderate | Allows config redirection (`npm_config_userconfig` → `.npmrc`), script-shell override (`npm_config_script_shell`), or code injection (`NODE_OPTIONS`) into checks and CLIs. | **Recommended before M1 commit.** |
 | **M1-S06** | `SafeCommandRunner` kills only direct child PID on timeout, not process group (`command-runner.ts:327–349`). | **Medium** | Moderate | Orphaned/detached grandchildren outlive timeouts and can keep running or exfiltrating. | **Defer to M1.1 / M2** (needs careful cross-platform handling). |
@@ -290,7 +292,7 @@ Existing M1 tests (`tests/unit/m1-env-isolation-staging.test.ts`, 7 tests) **pro
    - Route `scripts/live-integration-test.mjs` through `buildChildEnv` (M1-S09).
    - Optional OS-level sandbox adapter (Option D) as a dedicated **v0.5.x / v0.6 Security Sandbox** milestone.
 4. **Should isolated `HOME` be enabled by default?**  
-   **No (not globally in M1)** — it breaks npm/pnpm/yarn/Go/Cargo/Python user caches and creates a false sense of security against deliberate `/home/biswa/...` reads. Offer it later as an **opt-in** hygiene flag alongside real OS sandboxing, never marketed as a malicious-code boundary.
+   **No (not globally in M1)** — it breaks npm/pnpm/yarn/Go/Cargo/Python user caches and creates a false sense of security against deliberate `/home/<user>/...` reads. Offer it later as an **opt-in** hygiene flag alongside real OS sandboxing, never marketed as a malicious-code boundary.
 5. **Should sandboxing be optional or required?**  
    **Optional (explicitly configured per project: `checksSandbox: 'none' | 'bwrap' | 'required'`), defaulting to `'none'` until Ubuntu 24.04 AppArmor / cross-platform support is validated.** Never auto-enable a sandbox that silently fails open.
 6. **What should happen when a configured sandbox is unavailable?**  
@@ -298,7 +300,7 @@ Existing M1 tests (`tests/unit/m1-env-isolation-staging.test.ts`, 7 tests) **pro
 7. **Which checks are trusted, and which should be treated as untrusted?**  
    **Treat ALL repository-defined checks (`npm test`, `build`, `lint`, `node`, `pytest`, etc.) and any third-party dependency lifecycle hook as untrusted by default** with respect to Shipwright/cloud credentials. Only Shipwright's own TypeScript code and explicitly invoked, pinned integration CLIs (`gh`, `vercel`, `supabase`, hardened `git`) belong in the credential-bearing tier.
 8. **How should integration CLI authentication remain separate from project-controlled checks?**  
-   Keep the `EnvProfile` split (`git`/`gh`/`vercel`/`supabase` vs `check`), strip `SSH_AUTH_SOCK` from `check`, and for **true** strong isolation in a future milestone run `check` commands inside either (a) a separate unprivileged OS user (`shipwright-checks`) with ACLs denying `~biswa` and `shipwright.db`, or (b) a `bwrap` namespace (`--ro-bind` system libs, `--tmpfs $HOME`, `--unshare-net` for offline checks, masking `.env*`, unmounting `/run/user/<uid>`), requiring an explicit Ubuntu 24.04 AppArmor profile when `kernel.apparmor_restrict_unprivileged_userns = 1`.
+   Keep the `EnvProfile` split (`git`/`gh`/`vercel`/`supabase` vs `check`), strip `SSH_AUTH_SOCK` from `check`, and for **true** strong isolation in a future milestone run `check` commands inside either (a) a separate unprivileged OS user (`shipwright-checks`) with ACLs denying `~<user>` and `shipwright.db`, or (b) a `bwrap` namespace (`--ro-bind` system libs, `--tmpfs $HOME`, `--unshare-net` for offline checks, masking `.env*`, unmounting `/run/user/<uid>`), requiring an explicit Ubuntu 24.04 AppArmor profile when `kernel.apparmor_restrict_unprivileged_userns = 1`.
 
 ---
 

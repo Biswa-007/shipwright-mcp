@@ -4,6 +4,14 @@
   "description": "Project-aware MCP server for orchestrating Git operations, GitHub Actions, quality checks, Vercel deployments, Supabase releases, health monitoring, and rollbacks.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Biswa-007/shipwright-mcp.git"
+  },
+  "homepage": "https://github.com/Biswa-007/shipwright-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/Biswa-007/shipwright-mcp/issues"
+  },
   "keywords": [
     "mcp",
     "model-context-protocol",

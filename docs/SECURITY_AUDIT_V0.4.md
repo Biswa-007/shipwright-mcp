@@ -1,5 +1,7 @@
 # Shipwright MCP v0.4.0 — Adversarial Security Audit
 
+> **Historical snapshot:** Point-in-time audit of the **v0.4.0** codebase (`2026-12-28`, prior to v0.5.0 M1–M5). Original findings are preserved below; see [SECURITY.md](SECURITY.md) for current `v0.5.0` guarantees and residual risks.
+
 Date: 2026-12-28
 Scope: Complete codebase (`src/`, `scripts/`, `package.json`, `npm pack --dry-run`)
 
@@ -12,7 +14,7 @@ All 7 audit domains were reviewed adversarially. Five concrete findings (2 High,
 ### F-01 — HIGH: DNS-Rebinding TOCTOU Gap in `HealthClient`
 - **Component:** `src/integrations/http/health-client.ts`
 - **Evidence:** `HealthClient` previously validated hostnames with `validateHealthCheckUrl` (DNS lookup #1) and then passed the URL string to `globalThis.fetch`, which performs a second, unvalidated DNS resolution (DNS lookup #2). An attacker controlling DNS with TTL=0 could return a public IP during validation and `169.254.169.254` or `127.0.0.1` during connect.
-- **Fix:** Introduced `executeSafeHttpRequest` in [safe-http.ts](../../src/core/safe-http.ts) using `node:http` / `node:https` with `agent: false` and a custom connect-time `lookup` callback validating **every** resolved IP immediately before TCP connect, plus manual redirect re-validation and byte-bounded response streaming. Production calls in `HealthClient` (when no `fetchImpl` mock is supplied) and all notification providers now use `executeSafeHttpRequest`.
+- **Fix:** Introduced `executeSafeHttpRequest` in [safe-http.ts](../src/core/safe-http.ts) using `node:http` / `node:https` with `agent: false` and a custom connect-time `lookup` callback validating **every** resolved IP immediately before TCP connect, plus manual redirect re-validation and byte-bounded response streaming. Production calls in `HealthClient` (when no `fetchImpl` mock is supplied) and all notification providers now use `executeSafeHttpRequest`.
 - **Regression tests:** `tests/unit/security-audit-v04.test.ts`, `tests/unit/notifications.test.ts`, `tests/unit/health-diagnosis.test.ts`.
 
 ### F-02 — HIGH: Unredacted Discord & Slack Incoming Webhook URLs

@@ -1,5 +1,7 @@
 # Shipwright MCP v0.4 — Release Readiness Report
 
+> **Historical snapshot:** Point-in-time report from `2026-12-29` covering the **v0.4.0** release candidate (prior to v0.5.0 M1–M5). Original findings and test counts are preserved below; for the current `v0.5.0` state see [README.md](README.md), [CHANGELOG.md](CHANGELOG.md), and [V0_5_ROADMAP.md](V0_5_ROADMAP.md).
+
 **Audit Date:** 2026-12-29 (post release-hygiene pass)  
 **Repository:** `shipwright-mcp` (branch `main`, HEAD `b8de88c`)  
 **Current `package.json` Version:** `0.4.0`  
@@ -15,7 +17,7 @@ All local verification checks (`160/160` tests, typecheck, build, JSON Schema ch
 |---|---|
 | Branch | `main` |
 | HEAD commit | `b8de88c` — `feat: establish Shipwright v0.4.0` (`114` files, `32,285` insertions) |
-| Author / Local identity | `Biswajeet Das <Biswajeetdas079@gmail.com>` |
+| Author / Local identity | `Biswajeet Das` (Git author configured locally) |
 | Git tags | None (`tags=0`) |
 | Git remotes | None (`remotes=0`) |
 | Modified tracked files (7) | `PROJECT_CONTEXT.md`, `README.md`, `docs/V0.4_RELEASE_READINESS.md`, `package.json`, `src/integrations/supabase/supabase-client.ts`, `tests/integration/vercel-supabase-integration.test.ts`, `tests/unit/parsers.test.ts` |

@@ -2,7 +2,7 @@
 
 **Planning Date:** 2026-12-29  
 **Baseline:** `shipwright-mcp` v0.4.0 (`main` @ `e55bd2b`, `59` tools, `6` resources, `4` prompts, `node:sqlite` schema v1)  
-**Progress:** **v0.5.0 Release Candidate complete** on `feat/v0.5-m1-reliability-foundation` — M1 (`a78f324`), M2 + M3 (`754395a`), M4 (`5891738`), and M5 final verification (`60` tools, `7` resources, `4` prompts, SQLite schema v3). *Note: `RollbackService` plans remain in memory (15-min TTL).*
+**Progress:** **v0.5.0 Release Candidate published** on `feat/v0.5-m1-reliability-foundation` — M1 (`79ede25`), M2 + M3 (`fe06a68`), M4 (`1eac08f`), and M5 (`a4e0682`) (`60` tools, `7` resources, `4` prompts, SQLite schema v3). *Note: `RollbackService` plans remain in memory (15-min TTL).*
 
 ---
 
@@ -191,9 +191,26 @@ Make Shipwright dependable enough for daily unattended-read / human-approved-wri
 
 ---
 
-## 6. Explicitly Deferred (Not in v0.5)
+## 6. v0.5.0 Delivery Status & Deferred Items
+
+| Milestone | Published Commit | Status | Notes |
+|---|---|---|---|
+| v0.4.0 baseline (`main`) | `e55bd2b` | Completed | Frozen prior release candidate |
+| M1 — Env Isolation & Staging Parity | `79ede25` | Completed | Env-var isolation only (not OS/filesystem sandboxing); `GitClient` config neutralization |
+| M2 — Durable Plans & Approval Audit | `fe06a68` | Completed | SQLite Schema v2 (`release_plans`, `approval_audit`, `scrypt` verifiers, `cancel_release_plan`, `plans` resource); `RollbackService` plans remain in memory (15-min TTL) |
+| M3 — CLI Resilience & Golden Fixtures | `fe06a68` | Completed | Cached capability probes, `--output-format json` negotiation + hardened fallback, anonymized fixtures, privacy-safe parser telemetry |
+| M4 — Diagnosis & DORA Analytics | `1eac08f` | Completed | SQLite Schema v3, cross-layer `deployment_diagnose`, SHA-256 error fingerprinting, production-only DORA metrics, history filters, bounded dry-run-default `pruneTelemetry` |
+| M5 — Verification & Release Metadata | `a4e0682` | Completed (local + GitHub branch) | `26/26` test files (`234/234` tests), schema check, clean `npm pack --dry-run`; **not yet merged to `main`, tagged, or published to npm** |
+
+### Live vs Partially Verified (v0.5.0)
+- **Live read-only verified:** Git (`2.43.0`), GitHub (`gh 2.108.0`), Vercel (`69.10.0`), local STDIO/SQLite v3 server initialization & `shipwright_doctor` capability detection (`supabase 3.8.0` included).
+- **Partially verified / pending live auth:** Remote `supabase_migration_plan` dry-run was live-verified at v0.4.0 (`supabase 3.8.0`), while v0.5.0 session verification lacked `SUPABASE_ACCESS_TOKEN` in the shell (parser remains covered by golden fixtures).
+- **Not verified live:** Mutating external CLI paths (push, deploy, apply migrations, function deploy, workflow dispatch/cancel, rollback) and live Discord/Slack workspace deliveries.
+
+### Explicitly Deferred (Not in v0.5)
 - Cross-project dependency graphs and multi-repo release waves (revisit for **v0.6**).
 - Additional hosting/DB providers (Netlify, Fly.io, AWS, PlanetScale, GitLab) — wait until live multi-CLI validation proves the provider adapter contract under real load.
 - Autonomous background daemons, webhooks inbound listeners, or automatic production rollback.
 - Coupling any schema, fixture, or policy default to Evolvr or any single repository.
+- OS-level sandboxing / credential-file isolation and persistent `RollbackService` plans.
 

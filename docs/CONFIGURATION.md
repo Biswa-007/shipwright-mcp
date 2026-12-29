@@ -1,6 +1,6 @@
-# Shipwright Configuration Reference (`v0.5 M1`)
+# Shipwright Configuration Reference (`v0.5.0`)
 
-Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLite state directory. All v0.1.0 configs remain fully compatible — every v0.2.0 and v0.3.0 section is optional.
+Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLite state directory. All v0.1.0 configs remain fully compatible — every v0.2.0–v0.5.0 section is optional. The generated draft-2020-12 JSON Schema lives at [schemas/shipwright.config.schema.json](schemas/shipwright.config.schema.json).
 
 ## Locations & Environment Variables
 
@@ -9,14 +9,19 @@ Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLi
 | `SHIPWRIGHT_CONFIG` | `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` | Global JSON config path override |
 | `SHIPWRIGHT_STATE_DIR` | `$XDG_STATE_HOME/shipwright` -> `~/.local/state/shipwright` | Directory storing `shipwright.db` |
 | `SHIPWRIGHT_LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` (stderr only) |
-| `VERCEL_TOKEN` | CLI login | Optional Vercel authentication |
-| `SUPABASE_ACCESS_TOKEN` | CLI login | Optional Supabase authentication |
+| `GH_TOKEN` / `GITHUB_TOKEN` | CLI login | Optional GitHub CLI authentication (scoped only to `gh` subprocesses) |
+| `VERCEL_TOKEN` | CLI login | Optional Vercel CLI authentication (scoped only to `vercel` subprocesses) |
+| `SUPABASE_ACCESS_TOKEN` / `SUPABASE_DB_PASSWORD` | CLI login | Optional Supabase CLI authentication (scoped only to `supabase` subprocesses) |
+| `SHIPWRIGHT_WEBHOOK_*` / `SHIPWRIGHT_DISCORD_*` / `SHIPWRIGHT_SLACK_*` / `*_SIGNING_SECRET` | unset | Recommended env var naming for notification destinations/signing secrets (always stripped from child subprocesses) |
+| `SHIPWRIGHT_ENABLE_LIVE_TESTS` | unset | Must be `1` to run live integration modes in `scripts/live-integration-test.mjs` |
+| `SHIPWRIGHT_TEST_PROJECT` / `SHIPWRIGHT_TEST_TARGET` | unset | Explicit project ID and non-production target for `scripts/live-integration-test.mjs` |
 
 ## Top-level Schema (`version: 1`)
 
 - `version`: literal `1`
 - `policies` (optional): global default `preview` / `staging` / `production` / `database` policies
 - `releaseProfiles` (optional): global reusable release profile templates
+- `notifications` (optional): global notification provider definitions (`enabled`, `providers[]`)
 - `projects`: array of registered projects (unique `id`, absolute `path`)
 
 ## Project Sections
@@ -25,24 +30,29 @@ Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLi
 - `git`: `remote`, `productionBranch`, optional `stagingBranch`, `protectedBranches`, `allowProtectedPush`
 - `checks[]`: `id`, `executable`, `args`, `required`, `timeoutMs`, optional relative `cwd`, optional `envAllowlist` (unique uppercase non-secret env var names only — privileged tokens, passwords, connection strings, DSNs, webhooks, credential-file pointers, and `SHIPWRIGHT_*` notification secrets are rejected at both config load and runtime; see [SECURITY.md](SECURITY.md))
 - `vercel`: `enabled`, `mode` (`git` | `cli`), `productionBranch`, optional `stagingBranch`, `projectName`, `orgId`, `projectId`, `scope`, `initialDeployCompleted`
-- `supabase`: `enabled`, `workdir`, `targets.<name>` (`projectRef`, `environment`, `allowDestructiveMigrations`)
+- `supabase`: `enabled` (default `false`), `workdir` (default `"supabase"`, must be relative), `targets.<name>` (`projectRef` 10–40 lowercase alphanumeric, optional `environment`: `staging` | `production` | `preview` | `development`, `allowDestructiveMigrations` default `false`, optional `allowLiveTests`)
 
-### v0.2.0 / v0.3.0 Extensions (all optional)
-- `github`: `enabled`, `owner`, `repo`, `defaultBaseBranch`
+### v0.2.0–v0.5.0 Extensions (all optional)
+- `github`: `enabled` (default `true`), `owner`, `repo`, `defaultBaseBranch`
 - `healthChecks`:
   - `allowedDomains`: exact or `*.` wildcard hostnames permitted for health checks
   - `allowPrivateNetwork` (default `false`): keep `false` outside isolated local tests
-  - `maxResponseBytes` (default `65536`)
-  - `endpoints[]`: `id`, `url`, `method` (`GET` | `HEAD`), `expectedStatus`, `expectedBodyContains`, `timeoutMs`, `retries`, `retryDelayMs`, `observationWindowMs`
+  - `maxResponseBytes` (default `65536`, min `1024`, max `262144`)
+  - `endpoints[]`: `id` (default `"default"`), `url`, `method` (`GET` | `HEAD`, default `"GET"`), `expectedStatus` (default `200`), `expectedBodyContains`, `timeoutMs` (500–30000, default `10000`), `retries` (0–5, default `2`), `retryDelayMs` (100–15000, default `1000`), `observationWindowMs` (0–120000, default `0`)
 - `monorepo`:
   - `appRoots` (default `["apps"]`), `packageRoots` (default `["packages"]`)
   - `sharedPaths`: repo-relative paths triggering global impact across all workspaces
-  - `workspaces[]`: `name`, relative `path`, `kind` (`app` | `package` | `service`), `buildCommand`, `testCommand`, `deploymentTarget`, `dependsOn`
+  - `workspaces[]`: `name`, relative `path`, `kind` (`app` | `package` | `service`, default `"package"`), `buildCommand`, `testCommand`, `deploymentTarget`, `dependsOn`
 - `policies` (overrides global policies, which override built-in defaults):
   - `preview` / `staging` / `production`: `requiredChecks`, `allowDirtyWorkingTree`, `requireCleanWorkingTree`, `requirePullRequest`, `requirePassingCI`, `requireApproval`, `protectedBranchesOnly`, `requireHealthCheck`
   - `database`: `requireDryRun`, `blockDestructiveSql`, `requireProductionApproval`
 - `releaseProfiles.<name>` (overrides global profiles, which override built-ins `quick_preview`, `staging_release`, `production_release`):
-  - `description`, `target` (`preview` | `staging` | `production`), `runChecks`, `deployVercel`, `applyMigrations`, `supabaseTarget`, `edgeFunctions`, `runHealthChecks`, `requireApproval`
+  - `description`, `target` (`preview` | `staging` | `production`), `runChecks`, `deployVercel` (default `true`), `applyMigrations` (default `false`), `supabaseTarget`, `edgeFunctions`, `runHealthChecks` (default `false`), `requireApproval` (default `true`)
+- `notifications` (global or per-project):
+  - `enabled` (default `false`)
+  - `providers[]` (max `20`): `id`, `type` (`webhook` | `discord` | `slack`), `enabled` (default `true`), `webhookUrlEnv` or `urlEnv` (uppercase env var name — never a URL), optional `signingSecretEnv` (uppercase env var name — never a secret), `allowedDomains` (required non-empty for enabled `webhook` providers), optional `events` (`release_started` | `release_planned` | `release_succeeded` | `release_failed` | `deployment_unhealthy` | `rollback_completed` | `integration_failure` | `rollback_executed` | `health_check_failed`), `timeoutMs` (500–30000, default `10000`), `retries` (0–3, default `1`)
+- `liveTests` (project opt-in for `scripts/live-integration-test.mjs`):
+  - `allowLiveTests` (default `false`), optional `nonProductionTarget` (`preview` | `staging` | `development`)
 
 See [examples/shipwright.config.example.json](../examples/shipwright.config.example.json) for a starter config.
 

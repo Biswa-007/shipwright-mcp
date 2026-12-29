@@ -25,10 +25,10 @@ MCP Client (AI coding agent)
                           ▼
 ┌────────────────────────────────────────────────────────┐
 │  src/services/                                         │
-│  project, git, github, checks, deployment,             │
-│  deployment-intelligence, health, migration,           │
-│  monorepo, policy, profile, release, release-history,  │
-│  rollback, analytics                                   │
+│  project, git, github, github-actions, checks,         │
+│  deployment, deployment-intelligence, health,          │
+│  migration, monorepo, policy, profile, release,        │
+│  release-history, rollback, analytics, doctor          │
 └──────────────┬──────────────────────────┬──────────────┘
                ▼                          ▼
 ┌────────────────────────────┐  ┌────────────────────────┐
@@ -62,5 +62,6 @@ MCP Client (AI coding agent)
 - **Parser Fallback Telemetry (`src/core/parser-telemetry.ts`):** Bounded, deduplicated in-memory collector tracking only `cli`, `version`, `command`, `preferredFormat`, `actualParser` (`json | table | fallback`), `fallbackOccurred`, `fallbackReason`, and `timestamp` — never raw stdout/stderr, env vars, tokens, DB URLs, or full command args. Surfaced in `shipwright_doctor` and persisted as bounded `parser_fallback` rows in `release_events` during active release execution (listener failures never abort releases).
 - **Rollback Engine (`src/services/rollback-service.ts`):** Plans safe recovery using immutable `vercel rollback`, non-destructive `git revert`, and manual Supabase forward-fix/reverse-migration detection. Never runs `reset --hard`, force-push, `db reset`, or automatic SQL reversal. **Note:** `RollbackService` plans currently remain in memory with a 15-minute TTL (not yet persisted in `release_plans`).
 - **Monorepo Intelligence (`src/services/monorepo-service.ts`):** Discovers workspaces strictly from manifests/config (`pnpm-workspace.yaml`, `package.json#workspaces`, `turbo.json`, `nx.json`, `project.monorepo`) without scanning ignored or sensitive directories, computes reverse internal dependency BFS impact, and reports unknown mappings conservatively.
+- **Provider Adapters & Notifications (`src/providers/`):** Static interfaces for `SourceControlProvider` (GitHub), `DeploymentProvider` (Vercel), `DatabaseProvider` (Supabase), `HealthCheckProvider` (HTTP), and `NotificationProvider` (`NoopNotificationProvider`, `WebhookNotificationProvider`, `DiscordNotificationProvider`, `SlackNotificationProvider`, `CompositeNotificationProvider` with HMAC-SHA256 signing and LRU dedupe). See [PROVIDERS.md](PROVIDERS.md).
 - **Analytics (`src/services/analytics-service.ts`):** Derives legacy frequency/rate/duration/trend metrics plus four honest DORA metrics (`deploymentFrequency`, `leadTimeForChanges`, `changeFailureRate`, `meanTimeToRestore`) exclusively from persisted SQLite release records. Excludes preview/staging from DORA by default, deduplicates by `deployment_id`, never assumes ordinary failures are confirmed incidents or next deploys prove restoration, and attaches `status`, `sampleSize`, `coverage`, `confidence`, `missingData`, and `methodology` to every metric.
 - **Cross-Layer Diagnosis & Fingerprinting (`src/services/deployment-intelligence-service.ts`, `src/core/error-fingerprint.ts`):** Extends `deployment_diagnose` with optional correlation across persisted releases, GitHub Actions, Supabase migrations (opt-in), and health checks using explicit identifiers (`release_id`, `correlation_id`, `deployment_id`, `commit_sha`, `branch` — never timestamps alone). Reports provider states (`AVAILABLE | UNAVAILABLE | UNAUTHENTICATED | UNSUPPORTED | NOT_CONFIGURED | NOT_QUERIED`), classifies observations (`FACT | DERIVED_CONCLUSION | HYPOTHESIS | RECOMMENDATION`), computes deterministic secret-redacted SHA-256 error fingerprints with historical matching, and never performs autonomous remediation.
