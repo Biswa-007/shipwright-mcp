@@ -16,7 +16,7 @@ Coding agents frequently invoke raw CLI commands (`git push`, `vercel deploy`, `
 
 ## Quick Start
 
-> **Availability note:** `shipwright-mcp` is **not yet published** to the public npm registry. Once published (see [docs/PUBLISHING.md](docs/PUBLISHING.md)), one-command onboarding is:
+One-command onboarding from npm (stable `latest` channel):
 
 ```bash
 npx -y shipwright-mcp@latest setup
@@ -29,15 +29,8 @@ npm install -g shipwright-mcp
 shipwright-mcp setup
 ```
 
-Until npm publication is completed, install from source:
-
-```bash
-git clone https://github.com/Biswa-007/shipwright-mcp.git
-cd shipwright-mcp
-npm ci
-npm run build
-node dist/index.js setup
-```
+- **Release channels:** `latest` tracks stable releases (e.g., `0.6.0`); `next` tracks prerelease builds (e.g., `0.6.0-rc.0`).
+- **From source:** For local development or auditing before running, see [docs/INSTALLATION.md](docs/INSTALLATION.md).
 
 The setup wizard discovers your environment (Node.js, npm, Git, optional `gh`/`vercel`/`supabase` availability & auth), safely creates `~/.config/shipwright/config.json` (`0700`/`0600`, atomic writes, backups), helps register projects without assuming production branches or cloud refs, initializes the SQLite state store, runs `shipwright-mcp doctor`, and can auto-configure **Claude Desktop**, **Cursor**, **Visual Studio Code**, or **Windsurf** while preserving all existing MCP servers.
 
@@ -151,6 +144,8 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for subsystem details.
 
 ## Key Capabilities (v0.5.0)
 
+- **Unified CLI & guided onboarding:** Single `shipwright-mcp` executable combining the STDIO MCP server with `setup`, `init`, `doctor [--json]`, `config validate|show`, `project list|add|remove`, and `mcp-config list|show|install` (Claude Desktop, Cursor, VS Code, Windsurf with backup & JSONC-safe fallback).
+- **Automated distribution & CI/CD:** GitHub Actions CI (`ci.yml`), tag-triggered GitHub Releases (`release.yml`), npm Trusted Publishing via OIDC (`publish.yml`, zero static tokens), isolated `--omit=dev` tarball consumer smoke testing (`npm run test:package`), and one-command maintainer releases (`npm run release`).
 - **Multi-project orchestration:** One STDIO server manages multiple registered repositories via `~/.config/shipwright/config.json`.
 - **Durable release plans & approval audit (Schema v3):** Persisted `release_plans`, canonical SHA-256 `plan_hash`, salted `scrypt` verifiers (plaintext phrases never stored), append-only `approval_audit` with SQLite abort triggers, atomic execution claims, `cancel_release_plan`, and read-only interrupted-plan reconciliation.
 - **Staging parity:** Explicit `preview`, `staging`, and `production` targets across `ship_project`, policies, and profiles.
