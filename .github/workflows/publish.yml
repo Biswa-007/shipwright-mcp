@@ -1,0 +1,111 @@
+name: Publish to npm
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Verify & Publish via npm Trusted Publishing (OIDC)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js 24 (supports npm Trusted Publishing)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: npm
+
+      - name: Verify npm CLI meets trusted publishing minimum (>=11.5.1)
+        run: |
+          node -e "
+            const { execFileSync } = require('node:child_process');
+            const nodeVer = process.versions.node.split('.').map(Number);
+            const npmVer = execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim().split('.').map(Number);
+            const nodeOk = nodeVer[0] > 22 || (nodeVer[0] === 22 && nodeVer[1] >= 14);
+            const npmOk = npmVer[0] > 11 || (npmVer[0] === 11 && (npmVer[1] > 5 || (npmVer[1] === 5 && npmVer[2] >= 1)));
+            console.log('Node:', process.versions.node, 'npm:', npmVer.join('.'));
+            if (!nodeOk) throw new Error('Trusted publishing requires Node >= 22.14.0');
+            if (!npmOk) throw new Error('Trusted publishing requires npm >= 11.5.1');
+          "
+
+      - name: Validate stable semver tag, main reachability, and package metadata
+        id: meta
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::Only stable semver tags (vX.Y.Z) are eligible for npm publish. Got '$TAG'."
+            exit 1
+          fi
+          VERSION="${BASH_REMATCH[1]}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          git fetch origin main --depth=0 || git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Commit $GITHUB_SHA for tag $TAG is not reachable from origin/main."
+            exit 1
+          fi
+
+          PKG_JSON="$(node -e "const p=JSON.parse(require('node:fs').readFileSync('package.json','utf8')); console.log(JSON.stringify({name:p.name,version:p.version,repo:p.repository?.url}));")"
+          PKG_NAME="$(node -e "console.log(JSON.parse(process.argv[1]).name)" "$PKG_JSON")"
+          PKG_VERSION="$(node -e "console.log(JSON.parse(process.argv[1]).version)" "$PKG_JSON")"
+          if [[ "$PKG_VERSION" != "$VERSION" ]]; then
+            echo "::error::Tag version '$VERSION' does not match package.json version '$PKG_VERSION'."
+            exit 1
+          fi
+          echo "package_name=$PKG_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether version is already published on npm
+        id: check_npm
+        shell: bash
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.package_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if npm view "${PKG_NAME}@${VERSION}" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "${PKG_NAME}@${VERSION} is already published on npm; skipping publish to avoid overwriting."
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.check_npm.outputs.published == 'false'
+        run: npm ci
+
+      - name: Run full verification and consumer smoke test
+        if: steps.check_npm.outputs.published == 'false'
+        run: |
+          npm run typecheck
+          npm run schema:check
+          npm test
+          npm run build
+          npm pack --dry-run
+          npm run test:package
+
+      - name: Publish publicly using GitHub Actions OIDC Trusted Publishing
+        if: steps.check_npm.outputs.published == 'false'
+        run: npm publish --access public
+
+      - name: Verify published version on npm
+        if: steps.check_npm.outputs.published == 'false'
+        env:
+          PKG_NAME: ${{ steps.meta.outputs.package_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          PUBLISHED="$(npm view "${PKG_NAME}@${VERSION}" version)"
+          test "$PUBLISHED" = "$VERSION"
+          echo "Verified ${PKG_NAME}@${PUBLISHED} on npm registry."
