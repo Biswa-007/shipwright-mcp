@@ -4,10 +4,11 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 
 ## Overview
 
-- **Project:** `shipwright-mcp` v0.5.0 (expanded v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0 -> v0.5.0)
-- **Type:** Multi-project STDIO Model Context Protocol (MCP) developer operations platform.
+- **Project:** `shipwright-mcp` v0.6.0 (expanded v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0 -> v0.5.0 -> v0.6.0)
+- **Type:** Multi-project STDIO Model Context Protocol (MCP) developer operations platform & CLI.
 - **Runtime:** Node.js `v24.22.2` (`engines.node >= 22.14.0`, unflagged built-in `node:sqlite`, ESM, strict TypeScript `5.9.3`).
-- **Git:** `main` is the GitHub default branch (promoted from `feat/v0.5-m1-reliability-foundation` at `8fe92e7`, followed by the Supabase OS-keyring fix commit). Published milestones: v0.4.0 (`e55bd2b`), M1 (`79ede25`), M2+M3 (`fe06a68`), M4 (`1eac08f`), M5 (`a4e0682`), docs alignment (`8fe92e7`). Remote `origin` → `https://github.com/Biswa-007/shipwright-mcp.git` (`PUBLIC`).
+- **Git:** `main` is the GitHub default branch. Releases: `v0.5.0` (`0c1457c`, immutable), **`v0.6.0`** (`73e1fa5`, tag object `7bb101f`, GitHub Release `https://github.com/Biswa-007/shipwright-mcp/releases/tag/v0.6.0`). Earlier milestones: v0.4.0 (`e55bd2b`), M1 (`79ede25`), M2+M3 (`fe06a68`), M4 (`1eac08f`), M5 (`a4e0682`), docs alignment (`8fe92e7`), v0.6 PR #1 (`7eb3f5f`), v0.6 docs PR #2 (`01568df`). Remote `origin` → `https://github.com/Biswa-007/shipwright-mcp.git` (`PUBLIC`).
+- **npm:** `https://www.npmjs.com/package/shipwright-mcp` — `latest` → `0.6.0` (OIDC Trusted Publishing + SLSA v1 provenance), `next` → `0.6.0-rc.0`, historical placeholder `0.0.0-stage`. Owned by `biswa_07` (2FA `auth-and-writes`).
 - **Config:** `SHIPWRIGHT_CONFIG` -> `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` (JSON Schema: `docs/schemas/shipwright.config.schema.json`).
 - **State DB:** `SHIPWRIGHT_STATE_DIR/shipwright.db` -> `$XDG_STATE_HOME/shipwright/shipwright.db` -> `~/.local/state/shipwright/shipwright.db`.
 
@@ -31,7 +32,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **Providers (`src/providers/`):** `types.ts` (`NotificationEvent` + `NotificationDeliveryResult`*), `github-provider.ts`, `vercel-provider.ts`, `supabase-provider.ts`, `http-health-provider.ts`, `notification-provider.ts`, `notification-providers.ts`* (`WebhookNotificationProvider`, `DiscordNotificationProvider`, `SlackNotificationProvider`, `CompositeNotificationProvider`, HMAC-SHA256 signing & timing-safe verify).
 - **Services (`src/services/`):** `project`, `git`, `github`, `github-actions`*, `checks`, `deployment`, `deployment-intelligence`, `health`, `migration`, `monorepo`, `policy`, `profile`, `release` (correlation IDs + notification delivery events*), `release-history`, `rollback` (correlation IDs + `rollback_completed` notification*), `analytics`, `doctor`*.
 - **Tools (`src/tools/`):** **60 MCP tools** total (+`cancel_release_plan` in v0.5 M2).
-- **Server (`src/server/`):** `create-server.ts` (`SHIPWRIGHT_VERSION = '0.5.0'`, project-aware notification routing, shared `CliCapabilityService` & `ParserTelemetryCollector`, cross-layer DI into `DeploymentIntelligenceService`), `register-tools.ts`, `register-resources.ts` (**7 resources**), `register-prompts.ts` (4 prompts).
+- **Server (`src/server/`):** `create-server.ts` (`SHIPWRIGHT_VERSION = '0.6.0'`, project-aware notification routing, shared `CliCapabilityService` & `ParserTelemetryCollector`, cross-layer DI into `DeploymentIntelligenceService`), `register-tools.ts`, `register-resources.ts` (**7 resources**), `register-prompts.ts` (4 prompts).
 - **Scripts (`scripts/`):** `generate-config-schema.mjs`*, `live-integration-test.mjs`*.
 - **Docs (`docs/` & root):** Public packaged docs: `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/PROVIDERS.md`, `docs/schemas/shipwright.config.schema.json`*. Repository-only (excluded from npm tarball): `V0_4_RELEASE_READINESS.md`*, `V0_5_ROADMAP.md`*, `docs/V0.4_RELEASE_READINESS.md`* (archived/sanitized stub), `docs/SECURITY_AUDIT_V0.4.md`*. Root `LICENSE`* (MIT, Copyright 2026 Biswajeet Das).
 
@@ -51,6 +52,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 | v0.5 M5 (v0.5.0 release candidate + GitHub publication) | PUBLISHED (`a4e0682`) — 26 files, 234/234 tests (`3.89s`), typecheck, build, schema check, `npm pack --dry-run` (`168` files, `213,976` B packed, `internalFiles: []`, `hasFixtures: false`) |
 | v0.5.0 docs alignment & `main` promotion | PUBLISHED (`8fe92e7`) — `12` docs + `package.json`, `41/41` links valid, `main` fast-forwarded and set as default branch |
 | v0.5.0 Supabase keyring fix | PASS (26/26 files, `235/235` tests, `3.89s`, live read-only MCP `supabase_migration_plan` on `staging`: `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings [`1` destructive, `5` warnings], `dryRunSucceeded: true`, `supabase:json` with `0` fallbacks) |
+| v0.6.0 Public Distribution & Release | PUBLISHED (`73e1fa5`, tag `v0.6.0` / `7bb101f`) — `28/28` files, `251/251` tests, `typecheck`, `build`, `schema:check`, `npm pack --dry-run` (`183` entries, `249,722` B), CI run `52603499892` (`5/5`), GitHub Release run `52603507420` (PASS), npm OIDC publish run `52603507071` (`+ shipwright-mcp@0.6.0` + SLSA v1 provenance; post-publish `npm view` step hit immediate CDN propagation 404 before processing completed), live `npx -y shipwright-mcp@latest` onboarding & registry tarball STDIO handshake (`60`/`7`/`4`, `0` stdout leaks, `0600` config, Cursor preserved) PASS |
 
 ### Live vs Mocked Status
 - **Live verified (read-only / local):** Git CLI (`2.43.0`), `gh` CLI read-only (`github_inspect`, `github_list_workflows`), `vercel` CLI read-only (`vercel_inspect`, `vercel_list_deployments`), `supabase` CLI `3.8.0` read-only (`supabase_inspect`, `supabase_migration_plan` on `evolvr-preview` / `staging` — `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings, `hasDestructiveStatements: true`, `dryRunSucceeded: true`), npm registry read-only `npm view` (`E404` on `https://registry.npmjs.org/shipwright-mcp` — no public version published), Node 24 `node:sqlite` persistence & permissions, loopback HTTP health checks & webhooks (HMAC, retries, byte caps, POST redirect blocking), SSRF/DNS-pinning guards, policy non-bypass, monorepo BFS impact, analytics, schema generation/check, `shipwright_doctor`, spawned STDIO MCP protocol.
@@ -170,8 +172,16 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 
 ## Open Blockers / Pending External Work
 - **v0.5.0 published on GitHub** (`v0.5.0` @ `0c1457c`, `https://github.com/Biswa-007/shipwright-mcp/releases/tag/v0.5.0`); tag remains immutable.
-- **npm publication:** Not yet published (`npm whoami` requires login; `npm view shipwright-mcp` returns `E404`). First-publication bootstrap + `npm trust github` documented in `docs/PUBLISHING.md`.
+- **v0.6.0 published on GitHub & npm** (`v0.6.0` @ `73e1fa5`, tag `7bb101f`, `https://github.com/Biswa-007/shipwright-mcp/releases/tag/v0.6.0`, `https://www.npmjs.com/package/shipwright-mcp`).
+  - **npm dist-tags:** `latest` → `0.6.0`, `next` → `0.6.0-rc.0`, historical placeholder `0.0.0-stage` retained.
+  - **Trusted Publishing (OIDC):** Bound via `npm trust github` (`id: 37283967-c805-4643-9a07-23ad142eddf6`, `Biswa-007/shipwright-mcp`, `publish.yml`, `permissions: publish, stage publish`). Zero static `NPM_TOKEN`/`NODE_AUTH_TOKEN` secrets.
+  - **Provenance verified:** `https://registry.npmjs.org/-/npm/v1/attestations/shipwright-mcp@0.6.0` confirms `https://slsa.dev/provenance/v1` referencing `https://github.com/Biswa-007/shipwright-mcp`, `.github/workflows/publish.yml`, `refs/tags/v0.6.0` (Sigstore transparency log `https://search.sigstore.dev/?logIndex=4634673443`).
+  - **Follow-up items (non-blocking for v0.6.0):**
+    - Add a short retry/backoff loop to `publish.yml`'s post-publish `npm view` verification step (run `52603507071` published successfully but failed its immediate 0.2s `npm view` check before CDN propagation finished).
+    - Check `package.json` `bin` normalization (`"./dist/index.js"` emitted a publish warning about `"bin[shipwright-mcp]"`; published manifest resolved `"shipwright-mcp": "dist/index.js"` and `npx` works).
+    - Avoid blocking on `npm trust list` inside `scripts/release.mjs` preflight under `auth-and-writes` 2FA (prompts interactively for browser 2FA).
 - Live mutating CLI paths and live Discord/Slack deliveries remain unverified.
+- macOS and Windows CI jobs verify build and CLI flag portability only (full Vitest suite not yet run there).
 
 ## v0.6.0 Distribution & Developer Experience (`feat/v0.6-distribution-automation`)
 
@@ -191,5 +201,6 @@ Persistent architectural and implementation context for **Shipwright MCP**.
   - **Root cause:** `scripts/generate-config-schema.mjs` imported `../dist/config/schema.js` before `npm run build` ran in CI (`ERR_MODULE_NOT_FOUND` on Ubuntu Node `22.5.0` & `24`), and `vitest@5.1.2`/`vite@8.4.6`/`rolldown@1.6.0` require `>=22.12.0` while `node:sqlite` requires `--experimental-sqlite` on Node `22.5.0`–`22.12.x` (unflagged starting in `22.13.0`).
   - **Fix:** Explicitly approved bump of `engines.node` from `>=22.5.0` to `>=22.14.0` (aligning unflagged `node:sqlite`, Vitest 5, and npm OIDC); updated `DoctorService`, `release.mjs`, tests, and docs; reordered `build` strictly before `schema:check` across all 3 workflows and `release.mjs`; made `generate-config-schema.mjs` auto-compile `dist/config/schema.js` if absent; updated `smoke-test-package.mjs` with `--omit=dev` and `--tarball`; added dedicated `min-runtime` (`22.14.0`) tarball consumer CI job.
 - **Docs added:** `docs/CLI.md`, `docs/INSTALLATION.md`, `docs/PUBLISHING.md` (included in `package.json` `files` allowlist); updated `README.md` and `CHANGELOG.md` (`## [Unreleased]`).
-- **Verification:** `28/28` test files, `251/251` tests (`+1` tag-push recovery test; clean-room `rm -rf dist` verified standalone `schema:check` and full `npm ci -> typecheck -> build -> schema:check -> test -> pack -> test:package`), `npm pack --dry-run` (`183` entries, `249,692` B packed).
-- **Unverified / platform caveats:** Full test suite not yet executed on macOS/Windows (CI runs build + CLI smoke checks there); live npm Trusted Publishing requires one-time human bootstrap (`npm login`, initial `npm publish --access public`, and `npm trust github`).
+- **Verification:** `28/28` test files, `251/251` tests (`+1` tag-push recovery test; clean-room `rm -rf dist` verified standalone `schema:check` and full `npm ci -> typecheck -> build -> schema:check -> test -> pack -> test:package`), `npm pack --dry-run` (`183` entries, `249,722` B packed).
+- **Published status:** **LIVE on npm (`0.6.0`) and GitHub Releases (`v0.6.0`).** Public `npx -y shipwright-mcp@latest` onboarding (`configMode: 0600`, SQLite Schema v3, Cursor `existing-tool` preserved, emitted `npx -y shipwright-mcp@0.6.0`, `doctor` `coreReady: true`), registry tarball handshake (`60`/`7`/`4`, `0` stdout leaks, `4` stderr lines), and SLSA v1 provenance all verified.
+- **Unverified / platform caveats:** Full Vitest suite not yet executed on macOS/Windows (CI runs build + CLI smoke checks there); mutating external CLIs and live Discord/Slack delivery remain unverified.
