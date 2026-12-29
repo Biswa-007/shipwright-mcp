@@ -1,4 +1,4 @@
-# Shipwright Security Model (`v0.5 M1`)
+# Shipwright Security Model (`v0.5.0`)
 
 Shipwright can modify remote Git repositories, open pull requests, trigger deployments, roll back deployments, and apply database migrations. Every layer fails closed by default.
 
@@ -44,7 +44,10 @@ Shipwright can modify remote Git repositories, open pull requests, trigger deplo
 - Local-only built-in `node:sqlite` DB (`~/.local/state/shipwright/shipwright.db`, respecting `XDG_STATE_HOME` / `SHIPWRIGHT_STATE_DIR`).
 - Creates directory with mode `0o700` and restricts DB/`-wal`/`-shm` files to mode `0o600` (POSIX).
 - Redacts secrets and caps string/JSON field sizes before writing; never stores raw unrestricted command output, tokens, or env values.
-- `release_events` is append-only (no update/delete APIs).
+- `release_events` is append-only (no update/delete APIs except bounded operational telemetry pruning via `pruneTelemetry`, which preserves `release_started`, `release_succeeded`, `release_failed`, and `rollback_executed`).
+- `approval_audit` has `BEFORE UPDATE`/`BEFORE DELETE` SQLite abort triggers and deterministic `(plan_id, seq)` ordering; `pruneTelemetry` never touches `approval_audit`, `release_plans`, `releases`, or `release_steps`.
+- **Residual risks explicitly retained:** SQLite triggers protect against application bugs / normal SQL, **not** an attacker with direct write access to `shipwright.db`. `actor` fields are attribution metadata, not authenticated identity. `RollbackService` plans remain in memory (15-min TTL).
+- Error fingerprints (`src/core/error-fingerprint.ts`) redact secrets and strip signed URL queries, timestamps, UUIDs, deployment/request IDs, and absolute paths before hashing; raw stdout/stderr are never persisted in `error_fingerprints`.
 
 ## Policy Non-Bypass & Safe Recovery
 - `PolicyService` is enforced inside `GitService.push`, `DeploymentService.deploy`, `MigrationService.applyMigrations`, and `ReleaseService.planRelease` — standalone tools cannot bypass configured policies (e.g., `allowDirtyWorkingTree: false` blocks direct `vercel_deploy`).
@@ -55,4 +58,4 @@ Shipwright can modify remote Git repositories, open pull requests, trigger deplo
 
 ## MCP Transport & Resource Safety
 - STDIO transport: `stdout` is strictly MCP JSON-RPC; diagnostics go exclusively to `stderr`.
-- All 6 MCP resources are strictly read-only, bounded, scoped to registered projects, and scrubbed via `redactValue`.
+- All 7 MCP resources are strictly read-only, bounded, scoped to registered projects, and scrubbed via `redactValue` (the `plans` resource never returns plaintext approval phrases or `scrypt` verifiers).

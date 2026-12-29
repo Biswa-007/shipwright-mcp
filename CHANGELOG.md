@@ -2,6 +2,32 @@
 
 All notable changes to **Shipwright MCP** are documented in this file.
 
+## [0.5.0] — 2026-12-29 (Reliability Foundation, Durable Plans, CLI Resilience & Intelligent Diagnosis)
+
+### Added
+- **Per-Executable Environment Isolation & Staging Parity (M1 — `a78f324`):**
+  - Minimal `EnvProfile` (`check | git | gh | vercel | supabase`) in `SafeCommandRunner`, centralized case-insensitive `classifyEnvVar` / `validateEnvAllowlistEntries`, `SSH_AUTH_SOCK`/`SSH_AGENT_PID` scoped strictly to `git`, Category C (`NODE_OPTIONS`, `SHELL`, `EDITOR`, `PAGER`, `NPM_CONFIG_USERCONFIG`, wildcard `npm_config_*`) removed from checks, and `GitClient` config neutralization (`core.fsmonitor=false`, `core.pager=cat`, `diff.external=`, `core.hooksPath=<null-device>`, `--no-textconv`, `credential.helper=` on local ops).
+  - First-class `staging` target parity across `ship_project`, `ReleaseService`, `ProfileService`, `MigrationService`, and `prepare_release`, preventing implicit staging-to-production promotion.
+- **Durable Release Plans & Approval Audit — SQLite Schema v2 (M2 — `754395a`):**
+  - Canonical SHA-256 `plan_hash` and salted `scrypt` (`timingSafeEqual`) approval verifiers (`src/core/plan-integrity.ts`); plaintext approval phrases are never persisted.
+  - Durable `release_plans`, append-only `approval_audit` (SQLite `BEFORE UPDATE`/`BEFORE DELETE` abort triggers and deterministic `(plan_id, seq)`), atomic `BEGIN IMMEDIATE` execution claims, read-only crash reconciliation (`reconcileInterruptedPlans`), `cancel_release_plan` (**60 total tools**), and `shipwright://projects/{project_id}/plans` (**7 total resources**).
+- **CLI Capability Detection, Format Negotiation & Golden Fixtures (M3 — `754395a`):**
+  - Cached `CliCapabilityService` (`git`, `gh`, `vercel`, `supabase`, 5-min TTL keyed by resolved executable identity) surfaced in `shipwright_doctor`.
+  - Supabase `migration list` `--output-format json` negotiation with automatic unsupported-flag fallback and hardened parser compatibility (4-digit sequential + 8–14 digit timestamp versions, preamble+JSON, plain & Markdown backtick tables, strict stdout/stderr separation).
+  - Anonymized golden CLI fixture suite under `tests/fixtures/cli/` and privacy-safe `ParserTelemetryCollector` surfaced in `shipwright_doctor` and persisted as `parser_fallback` rows in `release_events`.
+- **Cross-Layer Diagnosis, Error Fingerprinting & DORA Analytics — SQLite Schema v3 (M4 — `5891738`):**
+  - Deterministic secret-redacted SHA-256 error fingerprinting (`src/core/error-fingerprint.ts`) with historical occurrence matching.
+  - Cross-layer `deployment_diagnose` correlation across persisted releases, GitHub Actions, Supabase, and health checks with strict provider states (`AVAILABLE | UNAVAILABLE | UNAUTHENTICATED | UNSUPPORTED | NOT_CONFIGURED | NOT_QUERIED`), identifier-only confidence (`EXACT | STRONG | PROBABLE | INSUFFICIENT_EVIDENCE`), and `FACT | DERIVED_CONCLUSION | HYPOTHESIS | RECOMMENDATION` observation labels.
+  - Four honest DORA metrics in `release_metrics` (`deploymentFrequency`, `leadTimeForChanges`, `changeFailureRate`, `meanTimeToRestore`) excluding preview/staging by default, with sample size, coverage, confidence, missing data, and methodology.
+  - Extended `release_history` filtering (`correlation_id`, `error_fingerprint`, `provider`, `failure_category`, `offset` pagination) and bounded dry-run-default telemetry pruning (`pruneTelemetry`, preserving `approval_audit`, `release_plans`, `releases`, and core lifecycle events).
+
+### Security & Known Limitations (Preserved Explicitly)
+- M1 provides environment-variable and cross-CLI token isolation only — **not** credential-file isolation, filesystem isolation, or OS-level sandboxing.
+- `GitClient` keeps `credential.helper` enabled on network operations (`fetch`, `pull --ff-only`, `push`); dynamic `filter.*` drivers remain a residual risk.
+- SQLite `approval_audit` triggers defend against application-level edits, not attackers with direct write access to `shipwright.db`.
+- `actor` fields are attribution metadata, not authenticated user identity.
+- `RollbackService` plans remain in memory (15-min TTL).
+
 ## [0.4.0] — 2026-12-28 (Operational Readiness, Integrations & Ecosystem)
 
 ### Added

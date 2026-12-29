@@ -56,3 +56,10 @@ Shipwright requires no extra configuration for CLI resilience:
 - **Supabase format negotiation:** For `supabase migration list`, Shipwright passes `--output-format json` only when help output verifies support. If the CLI rejects the flag or emits malformed/table output, Shipwright falls back cleanly to its hardened parser (JSON with preamble, plain pipe table, Markdown backtick-wrapped table, 4-digit sequential and 8–14 digit timestamp versions), keeping stderr separate from stdout.
 - **Privacy-safe telemetry:** `ParserTelemetryCollector` records only `{ cli, version, command, preferredFormat, actualParser, fallbackOccurred, fallbackReason, timestamp }` in a bounded, deduplicated ring buffer. Raw stdout, stderr, environment variables, tokens, credentials, DB URLs, and full command arguments are never stored. Summaries appear in `shipwright_doctor` (`telemetry.parser_fallbacks`), and fallbacks during active release execution are appended to `release_events` (`event_type = 'parser_fallback'`).
 - **Golden fixtures:** Representative anonymized CLI outputs live under `tests/fixtures/cli/` (`git/`, `gh/`, `vercel/`, `supabase/`) for deterministic offline regression testing (excluded from the published npm tarball).
+
+## Diagnosis, DORA Metrics, History Filters & Retention (`v0.5.0`)
+
+- `deployment_diagnose` accepts optional `release_id`, `include_ci` (default `true` when configured), `include_supabase` (default `false`), and `supabase_target`. No autonomous remediation is performed.
+- `release_metrics` computes production-only DORA metrics by default; pass `include_non_production: true` to include preview and staging deployments.
+- `release_history` supports bounded pagination (`limit` 1–200, `offset` >= 0) and optional filters `correlation_id`, `error_fingerprint`, `provider`, and `failure_category`.
+- `shipwright_doctor` runs a read-only dry-run telemetry retention preview (`storage.retention_preview`, 90-day cutoff, batch cap 500). Actual pruning (`ReleaseStore.pruneTelemetry({ dryRun: false })`) never touches `approval_audit`, `release_plans`, `releases`, `release_steps`, or core lifecycle events.
