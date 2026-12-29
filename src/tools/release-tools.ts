@@ -84,11 +84,16 @@ export function registerReleaseTools(server: McpServer, releaseService: ReleaseS
         allow_destructive_migrations: z
           .boolean()
           .optional()
-          .describe('Required only if target allows destructive migrations and user explicitly approved them.')
+          .describe('Required only if target allows destructive migrations and user explicitly approved them.'),
+        actor: z
+          .string()
+          .max(120)
+          .optional()
+          .describe('Optional attribution label for the approval audit log (attribution metadata, not authenticated identity).')
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
     },
-    async ({ plan_id, approval_phrase, approved_operations, allow_destructive_migrations }) =>
+    async ({ plan_id, approval_phrase, approved_operations, allow_destructive_migrations, actor }) =>
       runToolHandler(
         'execute_ship_plan',
         logger,
@@ -97,9 +102,39 @@ export function registerReleaseTools(server: McpServer, releaseService: ReleaseS
             planId: plan_id,
             approvalPhrase: approval_phrase,
             approvedOperations: approved_operations as ReleaseOperation[],
-            allowDestructiveMigrations: allow_destructive_migrations
+            allowDestructiveMigrations: allow_destructive_migrations,
+            actor
           }),
         (data) => data.warnings
+      )
+  );
+
+  server.registerTool(
+    'cancel_release_plan',
+    {
+      title: 'Cancel Release Plan',
+      description:
+        'Cancel a persisted release plan belonging to a registered project. Eligible states: DRAFT, AWAITING_APPROVAL, BLOCKED, APPROVED, INTERRUPTED. Idempotent if already CANCELLED. Rejects COMPLETED, FAILED, EXPIRED, and actively EXECUTING plans. Records an immutable PLAN_CANCELLED audit event.',
+      inputSchema: z.object({
+        project_id: z.string().min(1).describe('Registered Shipwright project identifier owning the plan.'),
+        plan_id: z.string().min(1).describe('Persisted release plan identifier to cancel.'),
+        reason: z.string().max(500).optional().describe('Optional cancellation reason recorded in the audit log.'),
+        actor: z
+          .string()
+          .max(120)
+          .optional()
+          .describe('Optional attribution label for the audit log (attribution metadata, not authenticated identity).')
+      }),
+      annotations: { readOnlyHint: false, idempotentHint: true, openWorldHint: false }
+    },
+    async ({ project_id, plan_id, reason, actor }) =>
+      runToolHandler('cancel_release_plan', logger, async () =>
+        releaseService.cancelPlan({
+          projectId: project_id,
+          planId: plan_id,
+          reason,
+          actor
+        })
       )
   );
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -5,14 +6,24 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { ErrorCodes, ShipwrightError } from '../core/errors.js';
 import { redactSecrets, redactValue } from '../core/secret-redactor.js';
 import type { ExtendedReleaseTarget } from '../core/types.js';
-import type {
-  HealthHistoryRecord,
-  PersistedReleaseDetail,
-  PersistedReleaseRecord,
-  PersistedReleaseStatus,
-  ReleaseEventRecord,
-  ReleaseHistoryFilter,
-  ReleaseStepRecord
+import {
+  ALLOWED_PLAN_TRANSITIONS,
+  type ApprovalAuditEventType,
+  type ApprovalAuditRecord,
+  type HealthHistoryRecord,
+  type InterruptedPlanOutcome,
+  type InterruptedPlanReconciliationItem,
+  type InterruptedPlanReconciliationReport,
+  type PersistedPlanStatus,
+  type PersistedReleaseDetail,
+  type PersistedReleasePlanRecord,
+  type PersistedReleaseRecord,
+  type PersistedReleaseStatus,
+  type PlanListFilter,
+  type PublicReleasePlanSummary,
+  type ReleaseEventRecord,
+  type ReleaseHistoryFilter,
+  type ReleaseStepRecord
 } from './release-store-types.js';
 
 const MAX_SHORT_FIELD_LENGTH = 256;
@@ -21,6 +32,7 @@ const MAX_MESSAGE_LENGTH = 1_024;
 const MAX_ERROR_MESSAGE_LENGTH = 2_000;
 const MAX_URL_LENGTH = 1_024;
 const MAX_DETAILS_JSON_LENGTH = 4_096;
+const MAX_CANONICAL_PLAN_JSON_LENGTH = 65_536;
 const MAX_ARRAY_ITEMS = 200;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
@@ -140,6 +152,75 @@ const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX idx_health_checks_checked_at ON health_checks(checked_at);
       CREATE INDEX idx_health_checks_release_id ON health_checks(release_id);
     `
+  },
+  {
+    version: 2,
+    name: 'durable_release_plans_and_approval_audit',
+    sql: `
+      CREATE TABLE release_plans (
+        plan_id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        target TEXT NOT NULL CHECK (target IN ('preview', 'staging', 'production')),
+        status TEXT NOT NULL CHECK (status IN (
+          'DRAFT', 'AWAITING_APPROVAL', 'BLOCKED', 'APPROVED', 'EXECUTING',
+          'COMPLETED', 'FAILED', 'CANCELLED', 'EXPIRED', 'INTERRUPTED'
+        )),
+        plan_hash TEXT NOT NULL CHECK (length(plan_hash) = 64),
+        canonical_plan_json TEXT NOT NULL,
+        plan_metadata_json TEXT NOT NULL DEFAULT '{}',
+        approval_verifier TEXT,
+        requires_approval INTEGER NOT NULL DEFAULT 1 CHECK (requires_approval IN (0, 1)),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        approved_at TEXT,
+        executed_at TEXT,
+        completed_at TEXT,
+        cancelled_at TEXT,
+        failure_reason TEXT,
+        correlation_id TEXT,
+        approved_by TEXT
+      );
+
+      CREATE INDEX idx_release_plans_project_status ON release_plans(project_id, status);
+      CREATE INDEX idx_release_plans_project_created ON release_plans(project_id, created_at DESC);
+      CREATE INDEX idx_release_plans_status_expires ON release_plans(status, expires_at);
+      CREATE INDEX idx_release_plans_hash ON release_plans(plan_hash);
+
+      CREATE TABLE approval_audit (
+        event_id TEXT PRIMARY KEY,
+        plan_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        event_type TEXT NOT NULL CHECK (event_type IN (
+          'PLAN_CREATED', 'APPROVAL_REQUESTED', 'APPROVAL_GRANTED',
+          'APPROVAL_REJECTED', 'PLAN_MODIFIED', 'PLAN_CANCELLED',
+          'PLAN_EXPIRED', 'EXECUTION_STARTED', 'EXECUTION_COMPLETED',
+          'EXECUTION_FAILED', 'EXECUTION_INTERRUPTED'
+        )),
+        plan_hash TEXT NOT NULL CHECK (length(plan_hash) = 64),
+        actor TEXT,
+        metadata_json TEXT,
+        created_at TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        FOREIGN KEY (plan_id) REFERENCES release_plans(plan_id) ON DELETE RESTRICT
+      );
+
+      CREATE UNIQUE INDEX idx_approval_audit_plan_seq ON approval_audit(plan_id, seq);
+      CREATE INDEX idx_approval_audit_plan_created ON approval_audit(plan_id, seq ASC);
+      CREATE INDEX idx_approval_audit_project_created ON approval_audit(project_id, created_at DESC);
+
+      CREATE TRIGGER trg_approval_audit_no_update
+      BEFORE UPDATE ON approval_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'approval_audit is append-only');
+      END;
+
+      CREATE TRIGGER trg_approval_audit_no_delete
+      BEFORE DELETE ON approval_audit
+      BEGIN
+        SELECT RAISE(ABORT, 'approval_audit is append-only');
+      END;
+    `
   }
 ];
 
@@ -204,6 +285,134 @@ interface HealthCheckRow {
   observation_completed: number;
   error_summary: string | null;
   checked_at: string;
+}
+
+interface ReleasePlanRow {
+  plan_id: string;
+  project_id: string;
+  target: ExtendedReleaseTarget;
+  status: PersistedPlanStatus;
+  plan_hash: string;
+  canonical_plan_json: string;
+  plan_metadata_json: string;
+  approval_verifier: string | null;
+  requires_approval: number;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+  approved_at: string | null;
+  executed_at: string | null;
+  completed_at: string | null;
+  cancelled_at: string | null;
+  failure_reason: string | null;
+  correlation_id: string | null;
+  approved_by: string | null;
+}
+
+interface ReleasePlanWithCountRow extends ReleasePlanRow {
+  audit_event_count?: number;
+}
+
+interface ApprovalAuditRow {
+  event_id: string;
+  plan_id: string;
+  project_id: string;
+  event_type: ApprovalAuditEventType;
+  plan_hash: string;
+  actor: string | null;
+  metadata_json: string | null;
+  created_at: string;
+  seq: number;
+}
+
+const FORBIDDEN_AUDIT_KEY_REGEX = /^(?:approval[-_]?phrase|approval[-_]?verifier|verifier|phrase)$/i;
+
+function stripForbiddenAuditKeys(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripForbiddenAuditKeys);
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (FORBIDDEN_AUDIT_KEY_REGEX.test(k)) {
+        continue;
+      }
+      out[k] = stripForbiddenAuditKeys(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function sanitizeAuditMetadata(metadata: Record<string, unknown> | undefined | null): string | null {
+  if (!metadata) {
+    return null;
+  }
+  const stripped = stripForbiddenAuditKeys(metadata);
+  return sanitizeJsonString(JSON.stringify(stripped), MAX_DETAILS_JSON_LENGTH);
+}
+
+function mapPlanRow(row: ReleasePlanRow): PersistedReleasePlanRecord {
+  return {
+    planId: row.plan_id,
+    projectId: row.project_id,
+    target: row.target,
+    status: row.status,
+    planHash: row.plan_hash,
+    canonicalPlanJson: row.canonical_plan_json,
+    planMetadataJson: row.plan_metadata_json,
+    approvalVerifier: row.approval_verifier,
+    requiresApproval: row.requires_approval === 1,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    expiresAt: row.expires_at,
+    approvedAt: row.approved_at,
+    executedAt: row.executed_at,
+    completedAt: row.completed_at,
+    cancelledAt: row.cancelled_at,
+    failureReason: row.failure_reason,
+    correlationId: row.correlation_id,
+    approvedBy: row.approved_by
+  };
+}
+
+export function toPublicPlanSummary(
+  plan: PersistedReleasePlanRecord,
+  auditEventCount?: number
+): PublicReleasePlanSummary {
+  return {
+    planId: plan.planId,
+    projectId: plan.projectId,
+    target: plan.target,
+    status: plan.status,
+    planHash: plan.planHash,
+    requiresApproval: plan.requiresApproval,
+    createdAt: plan.createdAt,
+    updatedAt: plan.updatedAt,
+    expiresAt: plan.expiresAt,
+    approvedAt: plan.approvedAt,
+    executedAt: plan.executedAt,
+    completedAt: plan.completedAt,
+    cancelledAt: plan.cancelledAt,
+    failureReason: plan.failureReason,
+    correlationId: plan.correlationId,
+    approvedBy: plan.approvedBy,
+    ...(auditEventCount !== undefined ? { auditEventCount } : {})
+  };
+}
+
+function mapAuditRow(row: ApprovalAuditRow): ApprovalAuditRecord {
+  return {
+    eventId: row.event_id,
+    planId: row.plan_id,
+    projectId: row.project_id,
+    eventType: row.event_type,
+    planHash: row.plan_hash,
+    actor: row.actor,
+    metadataJson: row.metadata_json,
+    createdAt: row.created_at,
+    seq: row.seq
+  };
 }
 
 /**
@@ -992,6 +1201,573 @@ export class ReleaseStore {
       return row ? mapReleaseRow(row) : null;
     } catch (error) {
       throw wrapStorageError(error, `Failed to find latest successful release for project "${projectId}"`);
+    }
+  }
+
+  public createReleasePlan(
+    record: PersistedReleasePlanRecord,
+    options?: {
+      actor?: string | null | undefined;
+      metadata?: Record<string, unknown> | undefined;
+    }
+  ): PersistedReleasePlanRecord {
+    this.assertOpen();
+    const planId = requireNonEmptyId(record.planId, 'planId');
+    const projectId = requireNonEmptyId(record.projectId, 'projectId');
+    if (!/^[0-9a-f]{64}$/.test(record.planHash)) {
+      throw new ShipwrightError({
+        code: ErrorCodes.VALIDATION_ERROR,
+        message: 'planHash must be a 64-character lowercase SHA-256 hex digest.',
+        recoverable: false
+      });
+    }
+    if (record.canonicalPlanJson.length > MAX_CANONICAL_PLAN_JSON_LENGTH) {
+      throw new ShipwrightError({
+        code: ErrorCodes.STORAGE_ERROR,
+        message: `Canonical plan payload exceeds maximum size of ${MAX_CANONICAL_PLAN_JSON_LENGTH} bytes.`,
+        recoverable: false
+      });
+    }
+    const sanitizedMetadata = sanitizeJsonString(record.planMetadataJson, MAX_CANONICAL_PLAN_JSON_LENGTH) ?? '{}';
+    const failureReason = sanitizeOptionalText(record.failureReason, MAX_ERROR_MESSAGE_LENGTH);
+    const correlationId = sanitizeOptionalText(record.correlationId, MAX_SHORT_FIELD_LENGTH);
+    const approvedBy = sanitizeOptionalText(record.approvedBy, MAX_SHORT_FIELD_LENGTH);
+
+    try {
+      return this.runInTransaction(() => {
+        this.db
+          .prepare(
+            `INSERT INTO release_plans (
+              plan_id, project_id, target, status, plan_hash,
+              canonical_plan_json, plan_metadata_json, approval_verifier,
+              requires_approval, created_at, updated_at, expires_at,
+              approved_at, executed_at, completed_at, cancelled_at,
+              failure_reason, correlation_id, approved_by
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            planId,
+            projectId,
+            record.target,
+            record.status,
+            record.planHash,
+            record.canonicalPlanJson,
+            sanitizedMetadata,
+            record.approvalVerifier,
+            record.requiresApproval ? 1 : 0,
+            record.createdAt,
+            record.updatedAt,
+            record.expiresAt,
+            record.approvedAt,
+            record.executedAt,
+            record.completedAt,
+            record.cancelledAt,
+            failureReason,
+            correlationId,
+            approvedBy
+          );
+
+        this.appendApprovalAudit({
+          planId,
+          projectId,
+          eventType: 'PLAN_CREATED',
+          planHash: record.planHash,
+          actor: options?.actor ?? null,
+          metadata: {
+            target: record.target,
+            status: record.status,
+            ...(options?.metadata ?? {})
+          },
+          createdAt: record.createdAt
+        });
+
+        if (record.status === 'AWAITING_APPROVAL' && record.requiresApproval) {
+          this.appendApprovalAudit({
+            planId,
+            projectId,
+            eventType: 'APPROVAL_REQUESTED',
+            planHash: record.planHash,
+            actor: options?.actor ?? null,
+            metadata: { target: record.target, expiresAt: record.expiresAt },
+            createdAt: record.createdAt
+          });
+        }
+
+        const row = this.db.prepare('SELECT * FROM release_plans WHERE plan_id = ?').get(planId) as unknown as ReleasePlanRow;
+        return mapPlanRow(row);
+      });
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to persist release plan "${planId}"`);
+    }
+  }
+
+  /**
+   * Internal retrieval including `approvalVerifier`. Never expose directly over MCP.
+   */
+  public getReleasePlan(planId: string): PersistedReleasePlanRecord | null {
+    this.assertOpen();
+    requireNonEmptyId(planId, 'planId');
+    try {
+      const row = this.db.prepare('SELECT * FROM release_plans WHERE plan_id = ?').get(planId) as
+        | ReleasePlanRow
+        | undefined;
+      return row ? mapPlanRow(row) : null;
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to read release plan "${planId}"`);
+    }
+  }
+
+  public getPublicReleasePlan(planId: string): PublicReleasePlanSummary | null {
+    this.assertOpen();
+    requireNonEmptyId(planId, 'planId');
+    try {
+      const row = this.db
+        .prepare(
+          `SELECT p.*, (SELECT COUNT(*) FROM approval_audit a WHERE a.plan_id = p.plan_id) AS audit_event_count
+           FROM release_plans p
+           WHERE p.plan_id = ?`
+        )
+        .get(planId) as ReleasePlanWithCountRow | undefined;
+      return row ? toPublicPlanSummary(mapPlanRow(row), row.audit_event_count ?? 0) : null;
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to read public release plan "${planId}"`);
+    }
+  }
+
+  public listReleasePlans(filter?: PlanListFilter): PublicReleasePlanSummary[] {
+    this.assertOpen();
+    const conditions: string[] = [];
+    const params: SQLInputValue[] = [];
+
+    if (filter?.projectId) {
+      conditions.push('p.project_id = ?');
+      params.push(requireNonEmptyId(filter.projectId, 'projectId'));
+    }
+    if (filter?.target) {
+      conditions.push('p.target = ?');
+      params.push(filter.target);
+    }
+    if (filter?.status) {
+      conditions.push('p.status = ?');
+      params.push(filter.status);
+    }
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const limit = normalizeLimit(filter?.limit);
+    params.push(limit);
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT p.*, (SELECT COUNT(*) FROM approval_audit a WHERE a.plan_id = p.plan_id) AS audit_event_count
+           FROM release_plans p
+           ${whereClause}
+           ORDER BY p.created_at DESC, p.rowid DESC
+           LIMIT ?`
+        )
+        .all(...params) as unknown as ReleasePlanWithCountRow[];
+      return rows.map((row) => toPublicPlanSummary(mapPlanRow(row), row.audit_event_count ?? 0));
+    } catch (error) {
+      throw wrapStorageError(error, 'Failed to list release plans');
+    }
+  }
+
+  public appendApprovalAudit(input: {
+    planId: string;
+    projectId: string;
+    eventType: ApprovalAuditEventType;
+    planHash: string;
+    actor?: string | null | undefined;
+    metadata?: Record<string, unknown> | undefined;
+    createdAt?: string | undefined;
+  }): ApprovalAuditRecord {
+    this.assertOpen();
+    const planId = requireNonEmptyId(input.planId, 'planId');
+    const projectId = requireNonEmptyId(input.projectId, 'projectId');
+    const eventId = `aud_${crypto.randomBytes(8).toString('hex')}`;
+    const actor = sanitizeOptionalText(input.actor, MAX_SHORT_FIELD_LENGTH);
+    const metadataJson = sanitizeAuditMetadata(input.metadata);
+    const createdAt = input.createdAt ?? new Date().toISOString();
+
+    try {
+      return this.runInTransaction(() => {
+        const seqRow = this.db
+          .prepare('SELECT COALESCE(MAX(seq), 0) AS max_seq FROM approval_audit WHERE plan_id = ?')
+          .get(planId) as { max_seq: number } | undefined;
+        const seq = (seqRow?.max_seq ?? 0) + 1;
+
+        this.db
+          .prepare(
+            `INSERT INTO approval_audit (
+              event_id, plan_id, project_id, event_type, plan_hash, actor, metadata_json, created_at, seq
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(eventId, planId, projectId, input.eventType, input.planHash, actor, metadataJson, createdAt, seq);
+
+        return {
+          eventId,
+          planId,
+          projectId,
+          eventType: input.eventType,
+          planHash: input.planHash,
+          actor,
+          metadataJson,
+          createdAt,
+          seq
+        };
+      });
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to append approval audit event for plan "${planId}"`);
+    }
+  }
+
+  public listApprovalAudit(planId: string): ApprovalAuditRecord[] {
+    this.assertOpen();
+    requireNonEmptyId(planId, 'planId');
+    try {
+      const rows = this.db
+        .prepare('SELECT * FROM approval_audit WHERE plan_id = ? ORDER BY seq ASC')
+        .all(planId) as unknown as ApprovalAuditRow[];
+      return rows.map(mapAuditRow);
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to list approval audit events for plan "${planId}"`);
+    }
+  }
+
+  public transitionPlanStatus(input: {
+    planId: string;
+    toStatus: PersistedPlanStatus;
+    eventType: ApprovalAuditEventType;
+    actor?: string | null | undefined;
+    failureReason?: string | null | undefined;
+    approvedBy?: string | null | undefined;
+    metadata?: Record<string, unknown> | undefined;
+    nowIso?: string | undefined;
+  }): PersistedReleasePlanRecord {
+    this.assertOpen();
+    const planId = requireNonEmptyId(input.planId, 'planId');
+    const nowIso = input.nowIso ?? new Date().toISOString();
+
+    try {
+      return this.runInTransaction(() => {
+        const row = this.db.prepare('SELECT * FROM release_plans WHERE plan_id = ?').get(planId) as
+          | ReleasePlanRow
+          | undefined;
+        if (!row) {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_NOT_FOUND,
+            message: `Release plan "${planId}" not found.`,
+            recoverable: true
+          });
+        }
+
+        const current = mapPlanRow(row);
+        const allowed = ALLOWED_PLAN_TRANSITIONS[current.status];
+        if (!allowed.has(input.toStatus)) {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_INVALID_TRANSITION,
+            message: `Cannot transition release plan "${planId}" from "${current.status}" to "${input.toStatus}".`,
+            recoverable: true,
+            details: { planId, currentStatus: current.status, requestedStatus: input.toStatus }
+          });
+        }
+
+        const approvedAt = input.toStatus === 'APPROVED' ? nowIso : current.approvedAt;
+        const executedAt = input.toStatus === 'EXECUTING' ? nowIso : current.executedAt;
+        const completedAt =
+          input.toStatus === 'COMPLETED' || input.toStatus === 'FAILED' ? nowIso : current.completedAt;
+        const cancelledAt = input.toStatus === 'CANCELLED' ? nowIso : current.cancelledAt;
+        const failureReason =
+          input.failureReason !== undefined
+            ? sanitizeOptionalText(input.failureReason, MAX_ERROR_MESSAGE_LENGTH)
+            : current.failureReason;
+        const approvedBy =
+          input.approvedBy !== undefined
+            ? sanitizeOptionalText(input.approvedBy, MAX_SHORT_FIELD_LENGTH)
+            : current.approvedBy;
+
+        const res = this.db
+          .prepare(
+            `UPDATE release_plans
+             SET status = ?, updated_at = ?, approved_at = ?, executed_at = ?,
+                 completed_at = ?, cancelled_at = ?, failure_reason = ?, approved_by = ?
+             WHERE plan_id = ? AND status = ?`
+          )
+          .run(
+            input.toStatus,
+            nowIso,
+            approvedAt,
+            executedAt,
+            completedAt,
+            cancelledAt,
+            failureReason,
+            approvedBy,
+            planId,
+            current.status
+          );
+
+        if (Number(res.changes) !== 1) {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_INVALID_TRANSITION,
+            message: `Concurrent status update prevented transition of plan "${planId}" to "${input.toStatus}".`,
+            recoverable: true
+          });
+        }
+
+        this.appendApprovalAudit({
+          planId,
+          projectId: current.projectId,
+          eventType: input.eventType,
+          planHash: current.planHash,
+          actor: input.actor ?? approvedBy ?? null,
+          metadata: {
+            fromStatus: current.status,
+            toStatus: input.toStatus,
+            ...(input.metadata ?? {})
+          },
+          createdAt: nowIso
+        });
+
+        const updated = this.db.prepare('SELECT * FROM release_plans WHERE plan_id = ?').get(planId) as unknown as ReleasePlanRow;
+        return mapPlanRow(updated);
+      });
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to transition release plan "${planId}" to "${input.toStatus}"`);
+    }
+  }
+
+  /**
+   * Atomically claims a plan for execution inside BEGIN IMMEDIATE:
+   * validates current status + conditional update, records APPROVAL_GRANTED (if not yet APPROVED)
+   * and EXECUTION_STARTED audit events in the same transaction.
+   */
+  public claimPlanForExecution(input: {
+    planId: string;
+    actor?: string | null | undefined;
+    approvedOperations: readonly string[];
+    nowIso?: string | undefined;
+  }): PersistedReleasePlanRecord {
+    this.assertOpen();
+    const planId = requireNonEmptyId(input.planId, 'planId');
+    const nowIso = input.nowIso ?? new Date().toISOString();
+
+    try {
+      return this.runInTransaction(() => {
+        const row = this.db.prepare('SELECT * FROM release_plans WHERE plan_id = ?').get(planId) as
+          | ReleasePlanRow
+          | undefined;
+        if (!row) {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_NOT_FOUND,
+            message: `Release plan "${planId}" not found.`,
+            recoverable: true
+          });
+        }
+
+        const current = mapPlanRow(row);
+        if (current.status === 'EXECUTING' || current.status === 'COMPLETED' || current.status === 'FAILED') {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_ALREADY_EXECUTED,
+            message: `Release plan "${planId}" is already in state "${current.status}" and cannot execute again.`,
+            recoverable: true,
+            suggestion: 'Generate a new plan with ship_project before running another release.'
+          });
+        }
+        if (current.status === 'CANCELLED') {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_CANCELLED,
+            message: `Release plan "${planId}" was cancelled and cannot execute.`,
+            recoverable: true
+          });
+        }
+        if (current.status === 'EXPIRED') {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_EXPIRED,
+            message: `Release plan "${planId}" has expired and cannot execute.`,
+            recoverable: true
+          });
+        }
+        if (current.status === 'BLOCKED') {
+          throw new ShipwrightError({
+            code: ErrorCodes.PROTECTED_OPERATION,
+            message: `Release plan "${planId}" is blocked and cannot execute.`,
+            recoverable: true
+          });
+        }
+        if (current.status !== 'AWAITING_APPROVAL' && current.status !== 'APPROVED') {
+          throw new ShipwrightError({
+            code: ErrorCodes.PLAN_INVALID_TRANSITION,
+            message: `Release plan "${planId}" cannot execute from state "${current.status}".`,
+            recoverable: true
+          });
+        }
+
+        const actor = sanitizeOptionalText(input.actor, MAX_SHORT_FIELD_LENGTH);
+
+        if (current.status === 'AWAITING_APPROVAL') {
+          this.transitionPlanStatus({
+            planId,
+            toStatus: 'APPROVED',
+            eventType: 'APPROVAL_GRANTED',
+            actor,
+            approvedBy: actor,
+            metadata: {
+              attributionNote: 'actor is attribution metadata, not authenticated identity',
+              approvedOperations: [...input.approvedOperations]
+            },
+            nowIso
+          });
+        }
+
+        return this.transitionPlanStatus({
+          planId,
+          toStatus: 'EXECUTING',
+          eventType: 'EXECUTION_STARTED',
+          actor,
+          metadata: { approvedOperations: [...input.approvedOperations] },
+          nowIso
+        });
+      });
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to claim release plan "${planId}" for execution`);
+    }
+  }
+
+  public expireStalePlans(options?: { projectId?: string | undefined; nowIso?: string | undefined }): number {
+    this.assertOpen();
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const conditions = [
+      `status IN ('DRAFT', 'AWAITING_APPROVAL', 'BLOCKED', 'APPROVED')`,
+      `expires_at < ?`
+    ];
+    const params: SQLInputValue[] = [nowIso];
+    if (options?.projectId) {
+      conditions.push('project_id = ?');
+      params.push(requireNonEmptyId(options.projectId, 'projectId'));
+    }
+
+    try {
+      return this.runInTransaction(() => {
+        const rows = this.db
+          .prepare(`SELECT * FROM release_plans WHERE ${conditions.join(' AND ')}`)
+          .all(...params) as unknown as ReleasePlanRow[];
+
+        for (const row of rows) {
+          this.transitionPlanStatus({
+            planId: row.plan_id,
+            toStatus: 'EXPIRED',
+            eventType: 'PLAN_EXPIRED',
+            metadata: { expiresAt: row.expires_at },
+            nowIso
+          });
+        }
+        return rows.length;
+      });
+    } catch (error) {
+      throw wrapStorageError(error, 'Failed to expire stale release plans');
+    }
+  }
+
+  /**
+   * Read-only (when markInterrupted=false) or safe local reconciliation for plans
+   * left in EXECUTING after an unexpected process termination.
+   * Never retries or mutates external deployments or databases.
+   */
+  public reconcileInterruptedPlans(options?: {
+    projectId?: string | undefined;
+    excludePlanIds?: ReadonlySet<string> | undefined;
+    markInterrupted?: boolean | undefined;
+    nowIso?: string | undefined;
+  }): InterruptedPlanReconciliationReport {
+    this.assertOpen();
+    const nowIso = options?.nowIso ?? new Date().toISOString();
+    const markInterrupted = options?.markInterrupted ?? false;
+    const exclude = options?.excludePlanIds ?? new Set<string>();
+
+    const conditions = [`status = 'EXECUTING'`];
+    const params: SQLInputValue[] = [];
+    if (options?.projectId) {
+      conditions.push('project_id = ?');
+      params.push(requireNonEmptyId(options.projectId, 'projectId'));
+    }
+
+    try {
+      return this.runInTransaction(() => {
+        const rows = this.db
+          .prepare(`SELECT * FROM release_plans WHERE ${conditions.join(' AND ')} ORDER BY executed_at ASC, created_at ASC`)
+          .all(...params) as unknown as ReleasePlanRow[];
+
+        const items: InterruptedPlanReconciliationItem[] = [];
+        for (const row of rows) {
+          if (exclude.has(row.plan_id)) {
+            continue;
+          }
+          const release = this.getRelease(row.plan_id);
+          let outcome: InterruptedPlanOutcome = 'unknown';
+          let reason = 'Execution process terminated with unknown remote outcome. Manual review required before retrying.';
+          let requiresManualReview = true;
+
+          if (release?.status === 'succeeded') {
+            outcome = 'known_succeeded';
+            reason = 'Associated release record confirms execution succeeded prior to process termination.';
+            requiresManualReview = false;
+          } else if (release?.status === 'failed' || release?.status === 'partial_failure') {
+            outcome = 'known_failed';
+            reason = `Associated release record shows terminal "${release.status}" outcome.`;
+            requiresManualReview = release.status === 'partial_failure';
+          }
+
+          let newStatus: PersistedPlanStatus = 'EXECUTING';
+          if (markInterrupted) {
+            const targetStatus: PersistedPlanStatus =
+              outcome === 'known_succeeded'
+                ? 'COMPLETED'
+                : outcome === 'known_failed'
+                  ? 'FAILED'
+                  : 'INTERRUPTED';
+            const eventType: ApprovalAuditEventType =
+              targetStatus === 'COMPLETED'
+                ? 'EXECUTION_COMPLETED'
+                : targetStatus === 'FAILED'
+                  ? 'EXECUTION_FAILED'
+                  : 'EXECUTION_INTERRUPTED';
+            this.transitionPlanStatus({
+              planId: row.plan_id,
+              toStatus: targetStatus,
+              eventType,
+              failureReason: targetStatus === 'COMPLETED' ? null : reason,
+              metadata: {
+                reconciled: true,
+                outcome,
+                releaseStatus: release?.status ?? null,
+                requiresManualReview
+              },
+              nowIso
+            });
+            newStatus = targetStatus;
+          }
+
+          items.push({
+            planId: row.plan_id,
+            projectId: row.project_id,
+            target: row.target,
+            previousStatus: 'EXECUTING',
+            newStatus,
+            outcome,
+            releaseStatus: release?.status ?? null,
+            requiresManualReview,
+            reason
+          });
+        }
+
+        return {
+          checkedAt: nowIso,
+          markedInterrupted: markInterrupted,
+          interruptedCount: items.length,
+          items
+        };
+      });
+    } catch (error) {
+      throw wrapStorageError(error, 'Failed to reconcile interrupted release plans');
     }
   }
 

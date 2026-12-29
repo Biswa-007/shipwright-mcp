@@ -1,0 +1,14 @@
+[
+  {
+    "id": 1001,
+    "name": "CI",
+    "path": ".github/workflows/ci.yml",
+    "state": "active"
+  },
+  {
+    "id": 1002,
+    "name": "Release",
+    "path": ".github/workflows/release.yml",
+    "state": "active"
+  }
+]

@@ -18,7 +18,7 @@ afterEach(async () => {
 });
 
 describe('MCP STDIO protocol integration (v0.4.0)', () => {
-  it('discovers all 59 tools, 6 resources, 4 prompts, runs shipwright_doctor, enforces policies, and persists release history across restart', async () => {
+  it('discovers all 60 tools, 7 resources, 4 prompts, runs shipwright_doctor, enforces policies, persists plans & release history across restart, and cancels pending plans', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'sw-mcp-'));
     tempDirs.push(dir);
     const repoDir = path.join(dir, 'sample-repo');
@@ -84,12 +84,15 @@ describe('MCP STDIO protocol integration (v0.4.0)', () => {
 
     const client1 = await connectClient();
     let executedReleaseId = '';
+    let persistedPendingPlanId = '';
+    let persistedPendingPhrase = '';
     try {
-      // 1. All 59 tools discovered
+      // 1. All 60 tools discovered
       const { tools } = await client1.listTools();
       const toolNames = tools.map((t) => t.name).sort();
-      expect(toolNames).toHaveLength(59);
+      expect(toolNames).toHaveLength(60);
       expect(toolNames).toEqual([
+        'cancel_release_plan',
         'deployment_compare',
         'deployment_diagnose',
         'deployment_health_check',
@@ -151,7 +154,7 @@ describe('MCP STDIO protocol integration (v0.4.0)', () => {
         'vercel_status'
       ]);
 
-      // 2. All 6 resources (1 static + 5 templated)
+      // 2. All 7 resources (1 static + 6 templated)
       const { resources } = await client1.listResources();
       expect(resources.map((r) => r.uri)).toContain('shipwright://projects');
 
@@ -160,6 +163,7 @@ describe('MCP STDIO protocol integration (v0.4.0)', () => {
       expect(templateUris).toEqual([
         'shipwright://projects/{project_id}/deployments',
         'shipwright://projects/{project_id}/overview',
+        'shipwright://projects/{project_id}/plans',
         'shipwright://projects/{project_id}/policies',
         'shipwright://projects/{project_id}/releases',
         'shipwright://projects/{project_id}/status'
@@ -252,6 +256,17 @@ describe('MCP STDIO protocol integration (v0.4.0)', () => {
       expect(execPayload.success).toBe(true);
       expect(execPayload.data.status).toBe('succeeded');
 
+      // 6b. Create a second pending plan that survives MCP server restart, then cancel/verify via plans resource.
+      const pendingShipRes = await client1.callTool({
+        name: 'ship_project',
+        arguments: { project_id: 'sample', target: 'preview', requested_operations: ['run_checks'] }
+      });
+      const pendingShipPayload = JSON.parse((pendingShipRes.content as Array<{ text: string }>)[0]!.text);
+      expect(pendingShipPayload.success).toBe(true);
+      expect(pendingShipPayload.data.planHash).toMatch(/^[0-9a-f]{64}$/);
+      persistedPendingPlanId = pendingShipPayload.data.planId;
+      persistedPendingPhrase = pendingShipPayload.data.approvalPhrase;
+
       // Unknown project returns structured isError response.
       const errResult = await client1.callTool({ name: 'git_status', arguments: { project_id: 'does-not-exist' } });
       expect(errResult.isError).toBe(true);
@@ -260,9 +275,46 @@ describe('MCP STDIO protocol integration (v0.4.0)', () => {
       await client1.close();
     }
 
-    // 7. Restart MCP server on same SHIPWRIGHT_STATE_DIR and confirm release history & analytics persisted!
+    // 7. Restart MCP server on same SHIPWRIGHT_STATE_DIR and confirm release history, analytics, AND pending plans persisted!
     const client2 = await connectClient();
     try {
+      // Read new plans resource — must contain both plans and NEVER expose approvalPhrase or approvalVerifier.
+      const plansResource = await client2.readResource({ uri: 'shipwright://projects/sample/plans' });
+      const plansRawText = (plansResource.contents[0] as { text: string }).text;
+      expect(plansRawText).not.toContain(persistedPendingPhrase);
+      expect(plansRawText).not.toContain('scrypt$');
+      expect(plansRawText).not.toContain('approvalVerifier');
+      const plansJson = JSON.parse(plansRawText);
+      expect(plansJson.count).toBe(2);
+      expect(plansJson.plans.some((p: { planId: string; status: string }) => p.planId === persistedPendingPlanId && p.status === 'AWAITING_APPROVAL')).toBe(true);
+
+      // Cancel persisted pending plan after restart, then confirm idempotency & execution blocked.
+      const cancelRes = await client2.callTool({
+        name: 'cancel_release_plan',
+        arguments: { project_id: 'sample', plan_id: persistedPendingPlanId, reason: 'Superseded in test', actor: 'test-user' }
+      });
+      const cancelPayload = JSON.parse((cancelRes.content as Array<{ text: string }>)[0]!.text);
+      expect(cancelPayload.success).toBe(true);
+      expect(cancelPayload.data.alreadyCancelled).toBe(false);
+      expect(cancelPayload.data.plan.status).toBe('CANCELLED');
+
+      const cancelAgain = await client2.callTool({
+        name: 'cancel_release_plan',
+        arguments: { project_id: 'sample', plan_id: persistedPendingPlanId }
+      });
+      expect(JSON.parse((cancelAgain.content as Array<{ text: string }>)[0]!.text).data.alreadyCancelled).toBe(true);
+
+      const execCancelled = await client2.callTool({
+        name: 'execute_ship_plan',
+        arguments: {
+          plan_id: persistedPendingPlanId,
+          approval_phrase: persistedPendingPhrase,
+          approved_operations: ['run_checks']
+        }
+      });
+      expect(execCancelled.isError).toBe(true);
+      expect(JSON.parse((execCancelled.content as Array<{ text: string }>)[0]!.text).error.code).toBe('PLAN_CANCELLED');
+
       const historyRes = await client2.callTool({
         name: 'release_history',
         arguments: { project_id: 'sample' }

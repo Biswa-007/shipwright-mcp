@@ -1,0 +1,2 @@
+  main 0123456 [origin/main] chore: initial commit
+* feature/sample-change 1234567 [origin/feature/sample-change: ahead 1] feat: add sample widget

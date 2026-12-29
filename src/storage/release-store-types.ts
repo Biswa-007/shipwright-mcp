@@ -121,3 +121,130 @@ export interface ReleaseComparisonResult {
     rightSteps: Array<{ operation: string; status: string }>;
   };
 }
+
+export type PersistedPlanStatus =
+  | 'DRAFT'
+  | 'AWAITING_APPROVAL'
+  | 'BLOCKED'
+  | 'APPROVED'
+  | 'EXECUTING'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED'
+  | 'EXPIRED'
+  | 'INTERRUPTED';
+
+export const ALLOWED_PLAN_TRANSITIONS: Record<PersistedPlanStatus, ReadonlySet<PersistedPlanStatus>> = {
+  DRAFT: new Set(['AWAITING_APPROVAL', 'BLOCKED', 'CANCELLED', 'EXPIRED']),
+  AWAITING_APPROVAL: new Set(['APPROVED', 'BLOCKED', 'CANCELLED', 'EXPIRED']),
+  BLOCKED: new Set(['CANCELLED', 'EXPIRED']),
+  APPROVED: new Set(['EXECUTING', 'AWAITING_APPROVAL', 'CANCELLED', 'EXPIRED']),
+  EXECUTING: new Set(['COMPLETED', 'FAILED', 'INTERRUPTED']),
+  INTERRUPTED: new Set(['COMPLETED', 'FAILED', 'CANCELLED']),
+  COMPLETED: new Set(),
+  FAILED: new Set(),
+  CANCELLED: new Set(),
+  EXPIRED: new Set()
+};
+
+export type ApprovalAuditEventType =
+  | 'PLAN_CREATED'
+  | 'APPROVAL_REQUESTED'
+  | 'APPROVAL_GRANTED'
+  | 'APPROVAL_REJECTED'
+  | 'PLAN_MODIFIED'
+  | 'PLAN_CANCELLED'
+  | 'PLAN_EXPIRED'
+  | 'EXECUTION_STARTED'
+  | 'EXECUTION_COMPLETED'
+  | 'EXECUTION_FAILED'
+  | 'EXECUTION_INTERRUPTED';
+
+export interface PersistedReleasePlanRecord {
+  planId: string;
+  projectId: string;
+  target: ExtendedReleaseTarget;
+  status: PersistedPlanStatus;
+  planHash: string;
+  canonicalPlanJson: string;
+  planMetadataJson: string;
+  approvalVerifier: string | null;
+  requiresApproval: boolean;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  approvedAt: string | null;
+  executedAt: string | null;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  failureReason: string | null;
+  correlationId: string | null;
+  approvedBy: string | null;
+}
+
+/**
+ * Safe public projection for MCP tools and resources.
+ * Never includes `approvalVerifier` or any plaintext approval phrase.
+ */
+export interface PublicReleasePlanSummary {
+  planId: string;
+  projectId: string;
+  target: ExtendedReleaseTarget;
+  status: PersistedPlanStatus;
+  planHash: string;
+  requiresApproval: boolean;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: string;
+  approvedAt: string | null;
+  executedAt: string | null;
+  completedAt: string | null;
+  cancelledAt: string | null;
+  failureReason: string | null;
+  correlationId: string | null;
+  approvedBy: string | null;
+  auditEventCount?: number | undefined;
+}
+
+export interface ApprovalAuditRecord {
+  eventId: string;
+  planId: string;
+  projectId: string;
+  eventType: ApprovalAuditEventType;
+  planHash: string;
+  actor: string | null;
+  metadataJson: string | null;
+  createdAt: string;
+  seq: number;
+}
+
+export interface PlanListFilter {
+  projectId?: string | undefined;
+  target?: ExtendedReleaseTarget | undefined;
+  status?: PersistedPlanStatus | undefined;
+  limit?: number | undefined;
+}
+
+export type InterruptedPlanOutcome =
+  | 'known_succeeded'
+  | 'known_failed'
+  | 'unknown';
+
+export interface InterruptedPlanReconciliationItem {
+  planId: string;
+  projectId: string;
+  target: ExtendedReleaseTarget;
+  previousStatus: PersistedPlanStatus;
+  newStatus: PersistedPlanStatus;
+  outcome: InterruptedPlanOutcome;
+  releaseStatus: PersistedReleaseStatus | null;
+  requiresManualReview: boolean;
+  reason: string;
+}
+
+export interface InterruptedPlanReconciliationReport {
+  checkedAt: string;
+  markedInterrupted: boolean;
+  interruptedCount: number;
+  items: InterruptedPlanReconciliationItem[];
+}

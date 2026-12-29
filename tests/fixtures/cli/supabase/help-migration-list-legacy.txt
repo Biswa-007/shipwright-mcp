@@ -1,0 +1,9 @@
+List local and remote migrations
+
+Usage:
+  supabase migration list [flags]
+
+Flags:
+  --db-url string      Lists migrations of the database specified by the connection string.
+  -h, --help           help for list
+  -p, --password string  Password to your remote Postgres database.

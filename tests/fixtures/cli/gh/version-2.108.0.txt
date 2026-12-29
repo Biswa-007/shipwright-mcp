@@ -1,0 +1,2 @@
+gh version 2.108.0 (2026-12-16)
+https://github.com/cli/cli/releases/tag/v2.108.0

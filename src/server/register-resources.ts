@@ -7,6 +7,7 @@ import type { GitService } from '../services/git-service.js';
 import type { PolicyService } from '../services/policy-service.js';
 import type { ProjectService } from '../services/project-service.js';
 import type { ReleaseHistoryService } from '../services/release-history-service.js';
+import type { ReleaseService } from '../services/release-service.js';
 
 export interface ResourceDependencies {
   registry: ProjectRegistry;
@@ -15,6 +16,7 @@ export interface ResourceDependencies {
   historyService: ReleaseHistoryService;
   intelligenceService: DeploymentIntelligenceService;
   policyService: PolicyService;
+  releaseService: ReleaseService;
 }
 
 function toJsonResource(uri: URL, data: unknown) {
@@ -185,6 +187,27 @@ export function registerAllResources(server: McpServer, deps: ResourceDependenci
         production: deps.policyService.inspectPolicy(projectId, 'production')
       };
       return toJsonResource(uri, policies);
+    }
+  );
+
+  // Template: persisted release plans (bounded to 25; never returns approval phrases or verifiers)
+  server.registerResource(
+    'project_plans',
+    new ResourceTemplate('shipwright://projects/{project_id}/plans', {
+      list: makeListCallback(deps.registry, 'plans', 'Plans'),
+      complete: makeProjectCompleter(deps.registry)
+    }),
+    {
+      title: 'Project Release Plans',
+      description:
+        'Persisted release plans (bounded to 25 records, read-only, sanitized; never exposes approval phrases or verifiers).',
+      mimeType: 'application/json'
+    },
+    async (uri, variables) => {
+      const projectId = decodeURIComponent(readStringVar(variables.project_id));
+      deps.registry.get(projectId); // Verify registered project isolation.
+      const plans = deps.releaseService.listPlans({ projectId, limit: 25 });
+      return toJsonResource(uri, { projectId, count: plans.length, plans });
     }
   );
 }

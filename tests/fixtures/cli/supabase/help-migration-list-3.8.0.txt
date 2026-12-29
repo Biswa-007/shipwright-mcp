@@ -1,0 +1,14 @@
+DESCRIPTION
+  List local migration files and the migration history of the target database.
+
+USAGE
+  supabase migration list [flags]
+
+FLAGS
+  --remote[=<ref|branch|url>]    Target a remote database.
+  --password, -p string          Database password for the project selected with --remote.
+
+GLOBAL FLAGS
+  --output-format choice         Output format: text, json, or stream-json (NDJSON) (choices: text, json, stream-json) (default: text)
+  --output, -o choice            output format of status variables (choices: env, pretty, json, toml, yaml, table, csv)
+  --agent choice                 Override agent detection: yes, no, or auto (choices: auto, yes, no) (default: auto)

@@ -1,8 +1,8 @@
 # Shipwright MCP v0.5 — Product & Architecture Roadmap
 
 **Planning Date:** 2026-12-29  
-**Baseline:** `shipwright-mcp` v0.4.0 (`59` tools, `6` resources, `4` prompts, `node:sqlite` schema v1)  
-**Scope:** Planning only — no v0.5 code has been implemented.
+**Baseline:** `shipwright-mcp` v0.4.0 (`main` @ `e55bd2b`, `59` tools, `6` resources, `4` prompts, `node:sqlite` schema v1)  
+**Progress:** M1 committed (`a78f324`); M2 + M3 implemented locally on `feat/v0.5-m1-reliability-foundation` (`60` tools, `7` resources, `4` prompts, SQLite schema v2, CLI capability detection, Supabase `--output-format json` negotiation, anonymized golden CLI fixtures, parser fallback telemetry). *Note: `RollbackService` plans remain in memory (15-min TTL).*
 
 ---
 

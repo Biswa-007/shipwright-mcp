@@ -47,3 +47,12 @@ Shipwright uses a global JSON configuration file (`version: 1`) and a local SQLi
 See [examples/shipwright.config.example.json](../examples/shipwright.config.example.json) for a starter config.
 
 > **Security note:** `envAllowlist` controls environment-variable inheritance only. Check scripts still run under the same OS user as Shipwright and can read files accessible to that user (including ignored `.env*` files and CLI auth stores) unless an OS-level sandbox is introduced in a future milestone.
+
+## CLI Capability Detection, Format Negotiation & Parser Telemetry
+
+Shipwright requires no extra configuration for CLI resilience:
+
+- **Capability probes:** On first use (or during `shipwright_doctor`), `CliCapabilityService` inspects `git`, `gh`, `vercel`, and `supabase` using `--version` plus command-specific `--help` probes (5s timeout, `shell: false`). Results are cached in memory for 5 minutes keyed by resolved executable identity (`realpath`, inode, size, mtime) and automatically invalidated when the resolved binary changes.
+- **Supabase format negotiation:** For `supabase migration list`, Shipwright passes `--output-format json` only when help output verifies support. If the CLI rejects the flag or emits malformed/table output, Shipwright falls back cleanly to its hardened parser (JSON with preamble, plain pipe table, Markdown backtick-wrapped table, 4-digit sequential and 8–14 digit timestamp versions), keeping stderr separate from stdout.
+- **Privacy-safe telemetry:** `ParserTelemetryCollector` records only `{ cli, version, command, preferredFormat, actualParser, fallbackOccurred, fallbackReason, timestamp }` in a bounded, deduplicated ring buffer. Raw stdout, stderr, environment variables, tokens, credentials, DB URLs, and full command arguments are never stored. Summaries appear in `shipwright_doctor` (`telemetry.parser_fallbacks`), and fallbacks during active release execution are appended to `release_events` (`event_type = 'parser_fallback'`).
+- **Golden fixtures:** Representative anonymized CLI outputs live under `tests/fixtures/cli/` (`git/`, `gh/`, `vercel/`, `supabase/`) for deterministic offline regression testing (excluded from the published npm tarball).

@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { loadShipwrightConfig, resolveConfigPath } from '../config/loader.js';
 import type { ProjectRegistry } from '../config/project-registry.js';
 import type { NotificationsConfig, ProjectConfig, ShipwrightConfig } from '../config/schema.js';
+import { CliCapabilityService, type CliCapability } from '../core/cli-capabilities.js';
 import type { CommandRunner } from '../core/command-runner.js';
 import { ErrorCodes, isShipwrightError } from '../core/errors.js';
+import type { ParserTelemetryCollector } from '../core/parser-telemetry.js';
 import { redactSecrets, redactValue } from '../core/secret-redactor.js';
 import { StderrLogger, type Logger } from '../core/types.js';
 import { resolveStateDbPath, type ReleaseStore } from '../storage/release-store.js';
@@ -69,6 +71,8 @@ export interface DoctorServiceOptions {
   runner: CommandRunner;
   registry?: ProjectRegistry | undefined;
   store?: ReleaseStore | undefined;
+  capabilityService?: CliCapabilityService | undefined;
+  telemetry?: ParserTelemetryCollector | undefined;
   configPath?: string | undefined;
   packageRoot?: string | undefined;
   cwd?: string | undefined;
@@ -127,14 +131,6 @@ function parseNodeVersion(raw: string): { major: number; minor: number; patch: n
   };
 }
 
-function extractFirstLine(output: string): string | null {
-  const line = output
-    .split(/\r?\n/)
-    .map((entry) => entry.trim())
-    .find((entry) => entry.length > 0);
-  return line ? redactSecrets(line).slice(0, 120) : null;
-}
-
 function isInMemoryDbPath(dbPath: string): boolean {
   return dbPath === ':memory:' || dbPath.startsWith('file::memory:');
 }
@@ -171,6 +167,8 @@ export class DoctorService {
   private readonly runner: CommandRunner;
   private readonly registry: ProjectRegistry | undefined;
   private readonly store: ReleaseStore | undefined;
+  private readonly capabilityService: CliCapabilityService;
+  private readonly telemetry: ParserTelemetryCollector | undefined;
   private readonly explicitConfigPath: string | undefined;
   private readonly packageRoot: string;
   private readonly cwd: string;
@@ -188,6 +186,14 @@ export class DoctorService {
     this.env = options.env ?? process.env;
     this.nodeVersion = options.nodeVersion ?? process.versions.node;
     this.logger = options.logger ?? new StderrLogger('doctor-service');
+    this.capabilityService =
+      options.capabilityService ??
+      new CliCapabilityService({
+        runner: this.runner,
+        defaultCwd: this.cwd,
+        env: this.env
+      });
+    this.telemetry = options.telemetry;
   }
 
   public async runDiagnostics(): Promise<DoctorReport> {
@@ -212,6 +218,8 @@ export class DoctorService {
     for (const group of cliChecks) {
       checks.push(...group);
     }
+
+    checks.push(this.checkParserTelemetry());
 
     checks.push(...this.checkNotifications(config, projects));
 
@@ -548,10 +556,57 @@ export class DoctorService {
     }
   }
 
+  private formatCapabilityDetails(cap: CliCapability): Record<string, unknown> {
+    return {
+      version: cap.version ?? 'unknown',
+      versionParsed: cap.versionParsed,
+      resolvedPath: cap.resolvedPath,
+      outputFormats: cap.outputFormats,
+      capabilities: cap.capabilities,
+      completeness: cap.completeness,
+      capabilityStatus: cap.status,
+      cached: cap.cached
+    };
+  }
+
+  private checkParserTelemetry(): DoctorCheck {
+    if (!this.telemetry) {
+      return {
+        id: 'telemetry.parser_fallbacks',
+        category: 'cli',
+        label: 'CLI Parser Telemetry',
+        status: 'ok',
+        message: 'No parser fallback telemetry collector configured for this diagnostics run.',
+        details: {
+          totalRecorded: 0,
+          fallbackCount: 0,
+          deduplicatedCount: 0,
+          countsByCliParser: {},
+          recentFallbacks: []
+        }
+      };
+    }
+
+    const summary = this.telemetry.getSummary(10);
+    return {
+      id: 'telemetry.parser_fallbacks',
+      category: 'cli',
+      label: 'CLI Parser Telemetry',
+      status: summary.fallbackCount > 0 ? 'warning' : 'ok',
+      message:
+        summary.fallbackCount > 0
+          ? `Observed ${summary.fallbackCount} CLI parser fallback(s) across ${summary.totalRecorded} recorded parse(s).`
+          : summary.totalRecorded > 0
+            ? `All ${summary.totalRecorded} recorded CLI parse(s) used preferred format without fallback.`
+            : 'No CLI parser invocations recorded yet in this process.',
+      details: { ...summary }
+    };
+  }
+
   private async checkGitCli(): Promise<DoctorCheck[]> {
-    const versionProbe = await this.runCliProbe('git', ['--version']);
-    if (!versionProbe.ok) {
-      if (versionProbe.missing) {
+    const cap = await this.capabilityService.detect('git', this.cwd);
+    if (!cap.installed) {
+      if (cap.status === 'unavailable') {
         return [
           {
             id: 'cli.git',
@@ -563,62 +618,49 @@ export class DoctorService {
           }
         ];
       }
-      if (versionProbe.permissionDenied) {
-        return [
-          {
-            id: 'cli.git',
-            category: 'cli',
-            label: 'Git CLI',
-            status: 'insufficient_permissions',
-            message: 'Permission denied while executing `git --version`.',
-            suggestion: 'Check execute permissions for the `git` binary.'
-          }
-        ];
-      }
       return [
         {
           id: 'cli.git',
           category: 'cli',
           label: 'Git CLI',
           status: 'unverified',
-          message: `Could not verify Git CLI: ${versionProbe.message}`,
-          suggestion: 'Confirm `git --version` runs cleanly from the shell.'
+          message: 'Could not verify Git CLI capability.',
+          suggestion: 'Confirm `git --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    if (versionProbe.timedOut || versionProbe.exitCode !== 0) {
+    if (!cap.versionParsed && cap.status === 'unverified' && cap.outputFormats.length === 0) {
       return [
         {
           id: 'cli.git',
           category: 'cli',
           label: 'Git CLI',
           status: 'unverified',
-          message: versionProbe.timedOut
-            ? '`git --version` timed out.'
-            : `\`git --version\` exited with code ${String(versionProbe.exitCode)}.`,
-          suggestion: 'Confirm `git --version` runs cleanly from the shell.'
+          message: 'Could not verify Git CLI version (`git --version` failed or timed out).',
+          suggestion: 'Confirm `git --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    const version = extractFirstLine(versionProbe.stdout) ?? 'unknown';
     return [
       {
         id: 'cli.git',
         category: 'cli',
         label: 'Git CLI',
         status: 'ok',
-        message: `Git CLI is available (${version}).`,
-        details: { version }
+        message: `Git CLI is available (${cap.version ?? 'unknown'}).`,
+        details: this.formatCapabilityDetails(cap)
       }
     ];
   }
 
   private async checkGitHubCliAndAuth(): Promise<DoctorCheck[]> {
-    const versionProbe = await this.runCliProbe('gh', ['--version']);
-    if (!versionProbe.ok) {
-      if (versionProbe.missing) {
+    const cap = await this.capabilityService.detect('gh', this.cwd);
+    if (!cap.installed) {
+      if (cap.status === 'unavailable') {
         return [
           {
             id: 'cli.gh',
@@ -630,53 +672,40 @@ export class DoctorService {
           }
         ];
       }
-      if (versionProbe.permissionDenied) {
-        return [
-          {
-            id: 'cli.gh',
-            category: 'cli',
-            label: 'GitHub CLI',
-            status: 'insufficient_permissions',
-            message: 'Permission denied while executing `gh --version`.',
-            suggestion: 'Check execute permissions for the `gh` binary.'
-          }
-        ];
-      }
       return [
         {
           id: 'cli.gh',
           category: 'cli',
           label: 'GitHub CLI',
           status: 'unverified',
-          message: `Could not verify GitHub CLI: ${versionProbe.message}`,
-          suggestion: 'Confirm `gh --version` runs cleanly from the shell.'
+          message: 'Could not verify GitHub CLI capability.',
+          suggestion: 'Confirm `gh --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    if (versionProbe.timedOut || versionProbe.exitCode !== 0) {
+    if (!cap.versionParsed && cap.status === 'unverified' && cap.outputFormats.length === 0) {
       return [
         {
           id: 'cli.gh',
           category: 'cli',
           label: 'GitHub CLI',
           status: 'unverified',
-          message: versionProbe.timedOut
-            ? '`gh --version` timed out.'
-            : `\`gh --version\` exited with code ${String(versionProbe.exitCode)}.`,
-          suggestion: 'Confirm `gh --version` runs cleanly from the shell.'
+          message: 'Could not verify GitHub CLI version (`gh --version` failed or timed out).',
+          suggestion: 'Confirm `gh --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    const version = extractFirstLine(versionProbe.stdout) ?? 'unknown';
     const cliCheck: DoctorCheck = {
       id: 'cli.gh',
       category: 'cli',
       label: 'GitHub CLI',
       status: 'ok',
-      message: `GitHub CLI is available (${version}).`,
-      details: { version }
+      message: `GitHub CLI is available (${cap.version ?? 'unknown'}).`,
+      details: this.formatCapabilityDetails(cap)
     };
 
     const authProbe = await this.runCliProbe('gh', ['auth', 'status']);
@@ -767,9 +796,9 @@ export class DoctorService {
   }
 
   private async checkVercelCliAndAuth(): Promise<DoctorCheck[]> {
-    const versionProbe = await this.runCliProbe('vercel', ['--version']);
-    if (!versionProbe.ok) {
-      if (versionProbe.missing) {
+    const cap = await this.capabilityService.detect('vercel', this.cwd);
+    if (!cap.installed) {
+      if (cap.status === 'unavailable') {
         return [
           {
             id: 'cli.vercel',
@@ -781,53 +810,40 @@ export class DoctorService {
           }
         ];
       }
-      if (versionProbe.permissionDenied) {
-        return [
-          {
-            id: 'cli.vercel',
-            category: 'cli',
-            label: 'Vercel CLI',
-            status: 'insufficient_permissions',
-            message: 'Permission denied while executing `vercel --version`.',
-            suggestion: 'Check execute permissions for the `vercel` binary.'
-          }
-        ];
-      }
       return [
         {
           id: 'cli.vercel',
           category: 'cli',
           label: 'Vercel CLI',
           status: 'unverified',
-          message: `Could not verify Vercel CLI: ${versionProbe.message}`,
-          suggestion: 'Confirm `vercel --version` runs cleanly from the shell.'
+          message: 'Could not verify Vercel CLI capability.',
+          suggestion: 'Confirm `vercel --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    if (versionProbe.timedOut || versionProbe.exitCode !== 0) {
+    if (!cap.versionParsed && cap.status === 'unverified' && cap.outputFormats.length === 0) {
       return [
         {
           id: 'cli.vercel',
           category: 'cli',
           label: 'Vercel CLI',
           status: 'unverified',
-          message: versionProbe.timedOut
-            ? '`vercel --version` timed out.'
-            : `\`vercel --version\` exited with code ${String(versionProbe.exitCode)}.`,
-          suggestion: 'Confirm `vercel --version` runs cleanly from the shell.'
+          message: 'Could not verify Vercel CLI version (`vercel --version` failed or timed out).',
+          suggestion: 'Confirm `vercel --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    const version = extractFirstLine(versionProbe.stdout) ?? extractFirstLine(versionProbe.stderr) ?? 'unknown';
     const cliCheck: DoctorCheck = {
       id: 'cli.vercel',
       category: 'cli',
       label: 'Vercel CLI',
       status: 'ok',
-      message: `Vercel CLI is available (${version}).`,
-      details: { version }
+      message: `Vercel CLI is available (${cap.version ?? 'unknown'}).`,
+      details: this.formatCapabilityDetails(cap)
     };
 
     const authEnvStatus = getEnvVarPresence(this.env, 'VERCEL_TOKEN');
@@ -934,9 +950,9 @@ export class DoctorService {
   }
 
   private async checkSupabaseCliAndAuth(): Promise<DoctorCheck[]> {
-    const versionProbe = await this.runCliProbe('supabase', ['--version']);
-    if (!versionProbe.ok) {
-      if (versionProbe.missing) {
+    const cap = await this.capabilityService.detect('supabase', this.cwd);
+    if (!cap.installed) {
+      if (cap.status === 'unavailable') {
         return [
           {
             id: 'cli.supabase',
@@ -948,46 +964,33 @@ export class DoctorService {
           }
         ];
       }
-      if (versionProbe.permissionDenied) {
-        return [
-          {
-            id: 'cli.supabase',
-            category: 'cli',
-            label: 'Supabase CLI',
-            status: 'insufficient_permissions',
-            message: 'Permission denied while executing `supabase --version`.',
-            suggestion: 'Check execute permissions for the `supabase` binary.'
-          }
-        ];
-      }
       return [
         {
           id: 'cli.supabase',
           category: 'cli',
           label: 'Supabase CLI',
           status: 'unverified',
-          message: `Could not verify Supabase CLI: ${versionProbe.message}`,
-          suggestion: 'Confirm `supabase --version` runs cleanly from the shell.'
+          message: 'Could not verify Supabase CLI capability.',
+          suggestion: 'Confirm `supabase --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    if (versionProbe.timedOut || versionProbe.exitCode !== 0) {
+    if (!cap.versionParsed && cap.status === 'unverified' && cap.outputFormats.length === 0) {
       return [
         {
           id: 'cli.supabase',
           category: 'cli',
           label: 'Supabase CLI',
           status: 'unverified',
-          message: versionProbe.timedOut
-            ? '`supabase --version` timed out.'
-            : `\`supabase --version\` exited with code ${String(versionProbe.exitCode)}.`,
-          suggestion: 'Confirm `supabase --version` runs cleanly from the shell.'
+          message: 'Could not verify Supabase CLI version (`supabase --version` failed or timed out).',
+          suggestion: 'Confirm `supabase --version` runs cleanly from the shell.',
+          details: this.formatCapabilityDetails(cap)
         }
       ];
     }
 
-    const version = extractFirstLine(versionProbe.stdout) ?? 'unknown';
     const authEnvStatus = getEnvVarPresence(this.env, 'SUPABASE_ACCESS_TOKEN');
 
     return [
@@ -996,8 +999,8 @@ export class DoctorService {
         category: 'cli',
         label: 'Supabase CLI',
         status: 'ok',
-        message: `Supabase CLI is available (${version}).`,
-        details: { version }
+        message: `Supabase CLI is available (${cap.version ?? 'unknown'}).`,
+        details: this.formatCapabilityDetails(cap)
       },
       {
         id: 'auth.supabase',

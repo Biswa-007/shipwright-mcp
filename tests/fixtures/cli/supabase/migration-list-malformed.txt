@@ -1,0 +1,3 @@
+Target: project sample-staging (abcdefghijklmnopqrst) · staging
+{"migrations": [{"local": "0001", "remote": "0001"
+truncated output without closing brace

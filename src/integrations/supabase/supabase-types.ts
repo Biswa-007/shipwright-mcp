@@ -40,6 +40,19 @@ export interface SupabaseMigrationListEntry {
   pending: boolean;
 }
 
+export interface SupabaseMigrationListParseResult {
+  entries: SupabaseMigrationListEntry[];
+  parserUsed: 'json' | 'table' | 'fallback';
+  fallbackOccurred: boolean;
+  fallbackReason: string | null;
+}
+
+export interface SupabaseRemoteMigrationListResult extends SupabaseMigrationListParseResult {
+  preferredFormat: 'json' | 'text';
+  cliVersion: string | null;
+  stderrPresent: boolean;
+}
+
 export interface SupabaseMigrationPlan {
   target: string;
   projectRef: string;

@@ -2,17 +2,32 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { ProjectRegistry } from '../config/project-registry.js';
 import { ErrorCodes, ShipwrightError, toShipwrightError } from '../core/errors.js';
+import type { ParserTelemetryCollector } from '../core/parser-telemetry.js';
 import { resolveExistingDirectory } from '../core/path-validator.js';
 import type { ProjectLockManager } from '../core/process-lock.js';
+import {
+  computePlanHash,
+  hashApprovalPhrase,
+  verifyApprovalPhrase,
+  verifyCanonicalPlanIntegrity,
+  type CanonicalReleasePlanPayload
+} from '../core/plan-integrity.js';
 import { createCorrelationId, getCurrentCorrelationId, type ExtendedReleaseTarget } from '../core/types.js';
 import type { NotificationEvent, NotificationProvider } from '../providers/types.js';
 import { GitClient } from '../integrations/git/git-client.js';
 import { SupabaseClient } from '../integrations/supabase/supabase-client.js';
 import type { SupabaseMigrationPlan } from '../integrations/supabase/supabase-types.js';
 import type { VercelProjectInspection } from '../integrations/vercel/vercel-types.js';
+import { toPublicPlanSummary } from '../storage/release-store.js';
 import type {
+  ApprovalAuditEventType,
+  InterruptedPlanReconciliationReport,
+  PersistedPlanStatus,
+  PersistedReleasePlanRecord,
   PersistedReleaseRecord,
   PersistedReleaseStatus,
+  PlanListFilter,
+  PublicReleasePlanSummary,
   ReleaseEventRecord,
   ReleaseStepRecord
 } from '../storage/release-store-types.js';
@@ -55,6 +70,44 @@ export interface ReleaseHistoryWriter {
   ): void;
   addStep(step: ReleaseStepRecord): void;
   appendEvent(event: ReleaseEventRecord): void;
+  createReleasePlan(
+    record: PersistedReleasePlanRecord,
+    options?: { actor?: string | null | undefined; metadata?: Record<string, unknown> | undefined }
+  ): PersistedReleasePlanRecord;
+  getReleasePlan(planId: string): PersistedReleasePlanRecord | null;
+  getPublicReleasePlan(planId: string): PublicReleasePlanSummary | null;
+  listReleasePlans(filter?: PlanListFilter): PublicReleasePlanSummary[];
+  appendApprovalAudit(input: {
+    planId: string;
+    projectId: string;
+    eventType: ApprovalAuditEventType;
+    planHash: string;
+    actor?: string | null | undefined;
+    metadata?: Record<string, unknown> | undefined;
+    createdAt?: string | undefined;
+  }): unknown;
+  transitionPlanStatus(input: {
+    planId: string;
+    toStatus: PersistedPlanStatus;
+    eventType: ApprovalAuditEventType;
+    actor?: string | null | undefined;
+    failureReason?: string | null | undefined;
+    approvedBy?: string | null | undefined;
+    metadata?: Record<string, unknown> | undefined;
+    nowIso?: string | undefined;
+  }): PersistedReleasePlanRecord;
+  claimPlanForExecution(input: {
+    planId: string;
+    actor?: string | null | undefined;
+    approvedOperations: readonly string[];
+    nowIso?: string | undefined;
+  }): PersistedReleasePlanRecord;
+  reconcileInterruptedPlans(options?: {
+    projectId?: string | undefined;
+    excludePlanIds?: ReadonlySet<string> | undefined;
+    markInterrupted?: boolean | undefined;
+    nowIso?: string | undefined;
+  }): InterruptedPlanReconciliationReport;
 }
 
 export type ReleaseOperation =
@@ -84,6 +137,7 @@ export interface ReleasePlan {
   projectId: string;
   target: ExtendedReleaseTarget;
   status: 'awaiting_approval' | 'blocked';
+  planHash: string;
   createdAt: string;
   expiresAt: string;
   approvalPhrase: string;
@@ -131,21 +185,26 @@ export interface ReleaseExecutionReport {
   };
 }
 
-interface StoredPlan {
-  plan: ReleasePlan;
-  executed: boolean;
+interface PersistedPlanMetadata {
+  allowedOperations: ReleaseOperation[];
+  deploymentStrategy: ReleasePlan['deploymentStrategy'];
+  supabaseTarget: string | null;
+  requestedFunctions: string[];
+  snapshot: RepositorySnapshot;
+  steps: string[];
+  warnings: string[];
+  blockers: string[];
+  migrationPlan: {
+    target: string;
+    projectRef: string;
+    environment: string;
+    pendingMigrations: string[];
+    hasDestructiveStatements: boolean;
+    dryRunSucceeded: boolean;
+  } | null;
 }
 
 const DEFAULT_PLAN_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-function timingSafeStringEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) {
-    return false;
-  }
-  return crypto.timingSafeEqual(bufA, bufB);
-}
 
 export class ReleaseService {
   private readonly registry: ProjectRegistry;
@@ -156,12 +215,13 @@ export class ReleaseService {
   private readonly migrationService: MigrationService;
   private readonly supabase: SupabaseClient;
   private readonly locks: ProjectLockManager;
-  private readonly store: ReleaseHistoryWriter | undefined;
+  private readonly store: ReleaseHistoryWriter;
   private readonly policyService: PolicyService | undefined;
   private readonly healthService: HealthService | undefined;
   private readonly notifications: NotificationProvider | undefined;
+  private readonly telemetry: ParserTelemetryCollector | undefined;
   private readonly planTtlMs: number;
-  private readonly plans = new Map<string, StoredPlan>();
+  private readonly activePlanIds = new Set<string>();
 
   constructor(deps: {
     registry: ProjectRegistry;
@@ -172,10 +232,11 @@ export class ReleaseService {
     migrationService: MigrationService;
     supabase: SupabaseClient;
     locks: ProjectLockManager;
-    store?: ReleaseHistoryWriter | undefined;
+    store: ReleaseHistoryWriter;
     policyService?: PolicyService | undefined;
     healthService?: HealthService | undefined;
     notifications?: NotificationProvider | undefined;
+    telemetry?: ParserTelemetryCollector | undefined;
     planTtlMs?: number;
   }) {
     this.registry = deps.registry;
@@ -190,6 +251,7 @@ export class ReleaseService {
     this.policyService = deps.policyService;
     this.healthService = deps.healthService;
     this.notifications = deps.notifications;
+    this.telemetry = deps.telemetry;
     this.planTtlMs = deps.planTtlMs ?? DEFAULT_PLAN_TTL_MS;
   }
 
@@ -522,15 +584,140 @@ export class ReleaseService {
     const planId = `release_${planNonce}`;
     const approvalPhrase = `SHIP ${input.projectId} ${input.target.toUpperCase()} ${shortTag}`;
     const createdAt = new Date();
-    const expiresAt = new Date(createdAt.getTime() + this.planTtlMs);
+    const createdAtIso = createdAt.toISOString();
+    const expiresAtIso = new Date(createdAt.getTime() + this.planTtlMs).toISOString();
+    const correlationId = getCurrentCorrelationId() ?? createCorrelationId('pln');
+
+    const canonicalPayload: CanonicalReleasePlanPayload = {
+      schemaVersion: 1,
+      projectId: input.projectId,
+      target: input.target,
+      deploymentStrategy,
+      allowedOperations: [...allowedOperations],
+      supabaseTarget: resolvedSupabaseTarget,
+      requestedFunctions: [...requestedFunctions],
+      git: {
+        remote: project.git.remote,
+        productionBranch: project.git.productionBranch,
+        stagingBranch: project.git.stagingBranch ?? null,
+        protectedBranches: [...project.git.protectedBranches],
+        allowProtectedPush: project.git.allowProtectedPush
+      },
+      snapshot: {
+        headOid: snapshot.headOid,
+        branch: snapshot.branch,
+        detached: snapshot.detached,
+        stagedPaths: [...snapshot.stagedPaths],
+        unstagedPaths: [...snapshot.unstagedPaths],
+        untrackedPaths: [...snapshot.untrackedPaths],
+        conflicts: [...snapshot.conflicts],
+        migrationsHash: snapshot.migrationsHash
+      },
+      checks: checksSummary
+        ? {
+            passed: checksSummary.passed,
+            requiredFailed: [...checksSummary.requiredFailed],
+            optionalFailed: [...checksSummary.optionalFailed],
+            results: checksSummary.results.map((r) => ({
+              id: r.id,
+              executable: r.executable,
+              args: [...r.args],
+              required: r.required,
+              passed: r.passed
+            }))
+          }
+        : null,
+      vercel: vercelInspection && project.vercel?.enabled
+        ? {
+            mode: project.vercel.mode,
+            productionBranch: project.vercel.productionBranch ?? null,
+            stagingBranch: project.vercel.stagingBranch ?? null,
+            projectId: project.vercel.projectId ?? null,
+            orgId: project.vercel.orgId ?? null,
+            scope: project.vercel.scope ?? null,
+            isFirstDeploymentRisk: vercelInspection.isFirstDeploymentRisk
+          }
+        : null,
+      migrationPlan: migrationPlan
+        ? {
+            target: migrationPlan.target,
+            projectRef: migrationPlan.projectRef,
+            environment: migrationPlan.environment,
+            pendingMigrations: [...migrationPlan.pendingMigrations],
+            hasDestructiveStatements: migrationPlan.hasDestructiveStatements,
+            dryRunSucceeded: migrationPlan.dryRunSucceeded
+          }
+        : null,
+      policy: {
+        blockers: [...blockers]
+      }
+    };
+
+    const { canonicalJson, planHash } = computePlanHash(canonicalPayload);
+    const approvalVerifier = hashApprovalPhrase(approvalPhrase);
+    const persistedStatus: PersistedPlanStatus = blockers.length > 0 ? 'BLOCKED' : 'AWAITING_APPROVAL';
+
+    const metadata: PersistedPlanMetadata = {
+      allowedOperations: [...allowedOperations],
+      deploymentStrategy,
+      supabaseTarget: resolvedSupabaseTarget,
+      requestedFunctions: [...requestedFunctions],
+      snapshot,
+      steps: [...steps],
+      warnings: [...warnings],
+      blockers: [...blockers],
+      migrationPlan: migrationPlan
+        ? {
+            target: migrationPlan.target,
+            projectRef: migrationPlan.projectRef,
+            environment: migrationPlan.environment,
+            pendingMigrations: [...migrationPlan.pendingMigrations],
+            hasDestructiveStatements: migrationPlan.hasDestructiveStatements,
+            dryRunSucceeded: migrationPlan.dryRunSucceeded
+          }
+        : null
+    };
+
+    this.store.createReleasePlan(
+      {
+        planId,
+        projectId: input.projectId,
+        target: input.target,
+        status: persistedStatus,
+        planHash,
+        canonicalPlanJson: canonicalJson,
+        planMetadataJson: JSON.stringify(metadata),
+        approvalVerifier,
+        requiresApproval: true,
+        createdAt: createdAtIso,
+        updatedAt: createdAtIso,
+        expiresAt: expiresAtIso,
+        approvedAt: null,
+        executedAt: null,
+        completedAt: null,
+        cancelledAt: null,
+        failureReason: blockers.length > 0 ? blockers.join(' | ') : null,
+        correlationId,
+        approvedBy: null
+      },
+      {
+        metadata: {
+          allowedOperations,
+          deploymentStrategy,
+          supabaseTarget: resolvedSupabaseTarget,
+          blockerCount: blockers.length
+        }
+      }
+    );
 
     const plan: ReleasePlan = {
       planId,
       projectId: input.projectId,
       target: input.target,
       status: blockers.length > 0 ? 'blocked' : 'awaiting_approval',
-      createdAt: createdAt.toISOString(),
-      expiresAt: expiresAt.toISOString(),
+      planHash,
+      createdAt: createdAtIso,
+      expiresAt: expiresAtIso,
       approvalPhrase,
       requiresApproval: true,
       allowedOperations,
@@ -546,21 +733,117 @@ export class ReleaseService {
       migrationPlan
     };
 
-    this.plans.set(planId, { plan, executed: false });
     return plan;
   }
 
-  public getPlan(planId: string): ReleasePlan {
-    const entry = this.plans.get(planId);
-    if (!entry) {
+  public getPlan(planId: string): PublicReleasePlanSummary {
+    const summary = this.store.getPublicReleasePlan(planId);
+    if (!summary) {
       throw new ShipwrightError({
         code: ErrorCodes.PLAN_NOT_FOUND,
-        message: `Release plan "${planId}" was not found or has been cleared.`,
+        message: `Release plan "${planId}" was not found.`,
         recoverable: true,
         suggestion: 'Generate a fresh release plan using ship_project.'
       });
     }
-    return entry.plan;
+    return summary;
+  }
+
+  public listPlans(filter?: PlanListFilter): PublicReleasePlanSummary[] {
+    return this.store.listReleasePlans(filter);
+  }
+
+  public reconcileInterruptedPlans(options?: {
+    projectId?: string | undefined;
+    markInterrupted?: boolean | undefined;
+  }): InterruptedPlanReconciliationReport {
+    return this.store.reconcileInterruptedPlans({
+      projectId: options?.projectId,
+      excludePlanIds: this.activePlanIds,
+      markInterrupted: options?.markInterrupted
+    });
+  }
+
+  public cancelPlan(input: {
+    projectId: string;
+    planId: string;
+    reason?: string | undefined;
+    actor?: string | undefined;
+  }): { plan: PublicReleasePlanSummary; alreadyCancelled: boolean } {
+    this.registry.get(input.projectId);
+    const existing = this.store.getReleasePlan(input.planId);
+    if (!existing) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_NOT_FOUND,
+        message: `Release plan "${input.planId}" not found.`,
+        recoverable: true,
+        suggestion: 'Verify the plan_id against shipwright://projects/{project_id}/plans.'
+      });
+    }
+    if (existing.projectId !== input.projectId) {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_PROJECT_MISMATCH,
+        message: `Release plan "${input.planId}" does not belong to project "${input.projectId}".`,
+        recoverable: false
+      });
+    }
+    if (existing.status === 'CANCELLED') {
+      const summary = this.store.getPublicReleasePlan(existing.planId) ?? toPublicPlanSummary(existing);
+      return { plan: summary, alreadyCancelled: true };
+    }
+    if (existing.status === 'EXECUTING') {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_INVALID_TRANSITION,
+        message: `Release plan "${input.planId}" is currently executing and cannot be safely cancelled.`,
+        recoverable: false,
+        suggestion: 'Wait for execution to complete or inspect release history for outcome.'
+      });
+    }
+    if (existing.status === 'COMPLETED' || existing.status === 'FAILED' || existing.status === 'EXPIRED') {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_INVALID_TRANSITION,
+        message: `Release plan "${input.planId}" is in terminal state "${existing.status}" and cannot be cancelled.`,
+        recoverable: false
+      });
+    }
+
+    const updated = this.store.transitionPlanStatus({
+      planId: existing.planId,
+      toStatus: 'CANCELLED',
+      eventType: 'PLAN_CANCELLED',
+      actor: input.actor ?? null,
+      failureReason: input.reason ?? 'Cancelled by user request.',
+      metadata: {
+        reason: input.reason ?? 'Cancelled by user request.',
+        attributionNote: 'actor is attribution metadata, not authenticated identity'
+      }
+    });
+    const summary = this.store.getPublicReleasePlan(updated.planId) ?? toPublicPlanSummary(updated);
+    return { plan: summary, alreadyCancelled: false };
+  }
+
+  private parsePlanMetadata(persisted: PersistedReleasePlanRecord): PersistedPlanMetadata {
+    try {
+      const parsed = JSON.parse(persisted.planMetadataJson) as PersistedPlanMetadata;
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.allowedOperations) || !parsed.snapshot) {
+        throw new Error('Missing required plan metadata fields.');
+      }
+      return parsed;
+    } catch (error) {
+      this.store.appendApprovalAudit({
+        planId: persisted.planId,
+        projectId: persisted.projectId,
+        eventType: 'PLAN_MODIFIED',
+        planHash: persisted.planHash,
+        metadata: { reason: 'corrupted_plan_metadata' }
+      });
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_INTEGRITY_MISMATCH,
+        message: `Persisted metadata for release plan "${persisted.planId}" is corrupted.`,
+        recoverable: false,
+        cause: error
+      });
+    }
   }
 
   /**
@@ -571,9 +854,10 @@ export class ReleaseService {
     approvalPhrase: string;
     approvedOperations: readonly ReleaseOperation[];
     allowDestructiveMigrations?: boolean | undefined;
+    actor?: string | undefined;
   }): Promise<ReleaseExecutionReport> {
-    const entry = this.plans.get(input.planId);
-    if (!entry) {
+    const persisted = this.store.getReleasePlan(input.planId);
+    if (!persisted) {
       throw new ShipwrightError({
         code: ErrorCodes.PLAN_NOT_FOUND,
         message: `Release plan "${input.planId}" not found.`,
@@ -582,36 +866,93 @@ export class ReleaseService {
       });
     }
 
-    const { plan } = entry;
-
-    if (entry.executed) {
+    if (persisted.status === 'EXECUTING' || persisted.status === 'COMPLETED' || persisted.status === 'FAILED') {
       throw new ShipwrightError({
         code: ErrorCodes.PLAN_ALREADY_EXECUTED,
-        message: `Release plan "${plan.planId}" has already been executed.`,
+        message: `Release plan "${persisted.planId}" has already been executed (status: "${persisted.status}").`,
         recoverable: true,
         suggestion: 'Generate a new plan with ship_project before running another release.'
       });
     }
 
-    if (Date.now() > Date.parse(plan.expiresAt)) {
+    if (persisted.status === 'CANCELLED') {
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_CANCELLED,
+        message: `Release plan "${persisted.planId}" was cancelled and cannot execute.`,
+        recoverable: true,
+        suggestion: 'Generate a new plan with ship_project if you still intend to release.'
+      });
+    }
+
+    if (persisted.status === 'EXPIRED') {
       throw new ShipwrightError({
         code: ErrorCodes.PLAN_EXPIRED,
-        message: `Release plan "${plan.planId}" expired at ${plan.expiresAt}.`,
+        message: `Release plan "${persisted.planId}" expired at ${persisted.expiresAt}.`,
         recoverable: true,
         suggestion: 'Generate a fresh plan with ship_project and request renewed approval.'
       });
     }
 
-    if (plan.status === 'blocked') {
+    if (persisted.status === 'INTERRUPTED') {
       throw new ShipwrightError({
-        code: ErrorCodes.PROTECTED_OPERATION,
-        message: `Release plan "${plan.planId}" is blocked and cannot execute: ${plan.blockers.join(' | ')}`,
-        recoverable: true,
-        details: { blockers: plan.blockers }
+        code: ErrorCodes.PLAN_INVALID_TRANSITION,
+        message: `Release plan "${persisted.planId}" was previously interrupted and requires manual review before any new release.`,
+        recoverable: false,
+        suggestion: 'Inspect release history and remote deployment/migration state, then create a fresh plan.'
       });
     }
 
-    if (!timingSafeStringEqual(input.approvalPhrase.trim(), plan.approvalPhrase)) {
+    if (persisted.status === 'BLOCKED') {
+      throw new ShipwrightError({
+        code: ErrorCodes.PROTECTED_OPERATION,
+        message: `Release plan "${persisted.planId}" is blocked and cannot execute: ${persisted.failureReason ?? 'policy blocker'}`,
+        recoverable: true,
+        details: { failureReason: persisted.failureReason }
+      });
+    }
+
+    if (Date.now() > Date.parse(persisted.expiresAt)) {
+      this.store.transitionPlanStatus({
+        planId: persisted.planId,
+        toStatus: 'EXPIRED',
+        eventType: 'PLAN_EXPIRED',
+        actor: input.actor ?? null,
+        metadata: { expiresAt: persisted.expiresAt }
+      });
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_EXPIRED,
+        message: `Release plan "${persisted.planId}" expired at ${persisted.expiresAt}.`,
+        recoverable: true,
+        suggestion: 'Generate a fresh plan with ship_project and request renewed approval.'
+      });
+    }
+
+    if (!verifyCanonicalPlanIntegrity(persisted.canonicalPlanJson, persisted.planHash)) {
+      this.store.appendApprovalAudit({
+        planId: persisted.planId,
+        projectId: persisted.projectId,
+        eventType: 'PLAN_MODIFIED',
+        planHash: persisted.planHash,
+        actor: input.actor ?? null,
+        metadata: { reason: 'canonical_plan_hash_mismatch' }
+      });
+      throw new ShipwrightError({
+        code: ErrorCodes.PLAN_INTEGRITY_MISMATCH,
+        message: `Canonical plan integrity check failed for "${persisted.planId}". Previous approval is invalidated.`,
+        recoverable: false,
+        suggestion: 'Re-run ship_project to generate a fresh, verified release plan.'
+      });
+    }
+
+    if (!verifyApprovalPhrase(input.approvalPhrase, persisted.approvalVerifier)) {
+      this.store.appendApprovalAudit({
+        planId: persisted.planId,
+        projectId: persisted.projectId,
+        eventType: 'APPROVAL_REJECTED',
+        planHash: persisted.planHash,
+        actor: input.actor ?? null,
+        metadata: { reason: 'invalid_approval_phrase' }
+      });
       throw new ShipwrightError({
         code: ErrorCodes.APPROVAL_INVALID,
         message: 'Approval phrase does not match the release plan. Execution aborted.',
@@ -619,6 +960,8 @@ export class ReleaseService {
         suggestion: 'Present the plan to the user and supply the exact approvalPhrase returned by ship_project.'
       });
     }
+
+    const metadata = this.parsePlanMetadata(persisted);
 
     if (input.approvedOperations.length === 0) {
       throw new ShipwrightError({
@@ -628,38 +971,80 @@ export class ReleaseService {
       });
     }
 
-    const allowedSet = new Set(plan.allowedOperations);
+    const allowedSet = new Set(metadata.allowedOperations);
     for (const op of input.approvedOperations) {
       if (!allowedSet.has(op)) {
         throw new ShipwrightError({
           code: ErrorCodes.OPERATION_NOT_APPROVED,
-          message: `Operation "${op}" is not part of release plan "${plan.planId}".`,
+          message: `Operation "${op}" is not part of release plan "${persisted.planId}".`,
           recoverable: true,
-          details: { allowedOperations: plan.allowedOperations }
+          details: { allowedOperations: metadata.allowedOperations }
         });
       }
     }
 
-    return this.locks.withLock(plan.projectId, `execute_ship_plan:${plan.planId}`, async () => {
+    return this.locks.withLock(persisted.projectId, `execute_ship_plan:${persisted.planId}`, async () => {
+      // Re-verify canonical plan integrity immediately before claiming execution.
+      const latest = this.store.getReleasePlan(persisted.planId);
+      if (!latest || !verifyCanonicalPlanIntegrity(latest.canonicalPlanJson, latest.planHash)) {
+        this.store.appendApprovalAudit({
+          planId: persisted.planId,
+          projectId: persisted.projectId,
+          eventType: 'PLAN_MODIFIED',
+          planHash: persisted.planHash,
+          actor: input.actor ?? null,
+          metadata: { reason: 'canonical_plan_hash_mismatch_pre_execute' }
+        });
+        throw new ShipwrightError({
+          code: ErrorCodes.PLAN_INTEGRITY_MISMATCH,
+          message: `Canonical plan integrity check failed for "${persisted.planId}".`,
+          recoverable: false
+        });
+      }
+
       // Re-verify repository state has not drifted since planning.
-      const currentSnapshot = await this.captureSnapshot(plan.projectId);
-      const drift = this.compareSnapshots(plan.snapshot, currentSnapshot);
+      const currentSnapshot = await this.captureSnapshot(persisted.projectId);
+      const drift = this.compareSnapshots(metadata.snapshot, currentSnapshot);
       if (drift.length > 0) {
+        this.store.appendApprovalAudit({
+          planId: persisted.planId,
+          projectId: persisted.projectId,
+          eventType: 'PLAN_MODIFIED',
+          planHash: persisted.planHash,
+          actor: input.actor ?? null,
+          metadata: { reason: 'repository_snapshot_drift', drift }
+        });
         throw new ShipwrightError({
           code: ErrorCodes.PLAN_SNAPSHOT_MISMATCH,
-          message: `Repository state changed since plan "${plan.planId}" was created: ${drift.join('; ')}`,
+          message: `Repository state changed since plan "${persisted.planId}" was created: ${drift.join('; ')}`,
           recoverable: true,
           suggestion: 'Re-run ship_project to inspect the new state and obtain fresh approval.',
           details: { drift }
         });
       }
 
-      entry.executed = true;
+      // Atomically approve (if AWAITING_APPROVAL) and claim EXECUTING in SQLite.
+      this.store.claimPlanForExecution({
+        planId: persisted.planId,
+        actor: input.actor ?? null,
+        approvedOperations: input.approvedOperations
+      });
+
+      this.activePlanIds.add(persisted.planId);
+      const plan = {
+        planId: persisted.planId,
+        projectId: persisted.projectId,
+        target: persisted.target,
+        supabaseTarget: metadata.supabaseTarget,
+        requestedFunctions: metadata.requestedFunctions,
+        warnings: metadata.warnings,
+        migrationPlan: metadata.migrationPlan
+      };
 
       const project = this.registry.get(plan.projectId);
       const startedAt = Date.now();
       const startedAtIso = new Date(startedAt).toISOString();
-      const correlationId = getCurrentCorrelationId() ?? createCorrelationId('rel');
+      const correlationId = getCurrentCorrelationId() ?? persisted.correlationId ?? createCorrelationId('rel');
       const executedSteps: ExecutedStepRecord[] = [];
       const warnings = [...plan.warnings];
       let deployment: ReleaseExecutionReport['deployment'];
@@ -667,6 +1052,10 @@ export class ReleaseService {
       let appliedMigrations: string[] = [];
       let verificationHealthy: boolean | null = null;
       let verificationSummary: string | null = null;
+
+      let detachTelemetry: (() => void) | undefined;
+
+      try {
 
       if (this.store) {
         this.store.createRelease({
@@ -703,6 +1092,38 @@ export class ReleaseService {
           createdAt: startedAtIso
         });
       }
+
+      const seenFallbacks = new Set<string>();
+      detachTelemetry = this.telemetry
+        ? this.telemetry.addFallbackListener((event) => {
+            const dedupeKey = `${event.cli}|${event.version ?? ''}|${event.command}|${event.actualParser}|${event.fallbackReason ?? ''}`;
+            if (seenFallbacks.has(dedupeKey) || seenFallbacks.size >= 25) {
+              return;
+            }
+            seenFallbacks.add(dedupeKey);
+            try {
+              this.store.appendEvent({
+                releaseId: plan.planId,
+                eventType: 'parser_fallback',
+                severity: 'warn',
+                message: `CLI parser fallback used for ${event.cli} (${event.command}): ${event.actualParser}${event.fallbackReason ? ` [${event.fallbackReason}]` : ''}.`,
+                metadataJson: JSON.stringify({
+                  correlationId,
+                  cli: event.cli,
+                  version: event.version,
+                  command: event.command,
+                  preferredFormat: event.preferredFormat,
+                  actualParser: event.actualParser,
+                  fallbackOccurred: event.fallbackOccurred,
+                  fallbackReason: event.fallbackReason
+                }),
+                createdAt: event.timestamp
+              });
+            } catch {
+              // Telemetry persistence must never break release execution.
+            }
+          })
+        : undefined;
 
       await this.emitNotification(plan.planId, {
         eventId: `${plan.planId}_started`,
@@ -1002,6 +1423,21 @@ export class ReleaseService {
         ...(deployment ? { metadata: { deploymentId: deployment.id, deploymentState: deployment.state } } : {})
       });
 
+      this.store.transitionPlanStatus({
+        planId: plan.planId,
+        toStatus: failedError ? 'FAILED' : 'COMPLETED',
+        eventType: failedError ? 'EXECUTION_FAILED' : 'EXECUTION_COMPLETED',
+        actor: input.actor ?? null,
+        failureReason: failedError ? failedError.message : null,
+        metadata: {
+          status,
+          durationMs: totalDurationMs,
+          ...(deployment ? { deploymentId: deployment.id, deploymentState: deployment.state } : {}),
+          ...(failedError ? { errorCode: failedError.code, failedOperation: failedError.failedOperation } : {})
+        },
+        nowIso: completedAtIso
+      });
+
       return {
         planId: plan.planId,
         projectId: plan.projectId,
@@ -1015,6 +1451,10 @@ export class ReleaseService {
         warnings,
         ...(failedError ? { error: failedError } : {})
       };
+      } finally {
+        detachTelemetry?.();
+        this.activePlanIds.delete(persisted.planId);
+      }
     });
   }
 }

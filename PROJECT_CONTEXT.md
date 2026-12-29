@@ -7,7 +7,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **Project:** `shipwright-mcp` v0.4.0 (expanded v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0)
 - **Type:** Multi-project STDIO Model Context Protocol (MCP) developer operations platform.
 - **Runtime:** Node.js `v24.22.2` (`engines.node >= 22.5.0`, built-in `node:sqlite`), ESM, strict TypeScript `5.9.3`.
-- **Git:** v0.4.0 frozen on `main` at `e55bd2b` (`chore: finalize Shipwright v0.4.0 release candidate`); active development branch `feat/v0.5-m1-reliability-foundation` (branched directly from `e55bd2b`). Local identity configured (`Biswajeet Das <Biswajeetdas079@gmail.com>`), no tags/remotes yet.
+- **Git:** v0.4.0 frozen on `main` at `e55bd2b`; v0.5 M1 committed on `feat/v0.5-m1-reliability-foundation` at `a78f324` (`feat: harden command execution and staging release safety`); M2 changes uncommitted on `feat/v0.5-m1-reliability-foundation`. Local identity configured (`Biswajeet Das <Biswajeetdas079@gmail.com>`), no tags/remotes yet.
 - **Config:** `SHIPWRIGHT_CONFIG` -> `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` (JSON Schema: `docs/schemas/shipwright.config.schema.json`).
 - **State DB:** `SHIPWRIGHT_STATE_DIR/shipwright.db` -> `$XDG_STATE_HOME/shipwright/shipwright.db` -> `~/.local/state/shipwright/shipwright.db`.
 
@@ -24,14 +24,14 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 
 ## Key Modules (v0.4.0 Additions Marked with *)
 
-- **Core (`src/core/`):** `command-runner.ts` (`gh` allowlisted; **v0.5 M1 hardened:** `EnvProfile` + `buildChildEnv`, centralized case-insensitive `classifyEnvVar` + `validateEnvAllowlistEntries`, `SAFE_ENV_VAR_NAME_REGEX`, SSH agent vars scoped strictly to `git`, Category C vars & wildcard `npm_config_*` removed from checks, proxy/CA vars moved to CLI profiles only*), `path-validator.ts`, `url-validator.ts` (extended reserved IPv4/IPv6 ranges), `safe-http.ts` (connect-time DNS-pinned HTTP/HTTPS client closing DNS-rebinding TOCTOU), `secret-redactor.ts` (Discord/Slack webhook URLs + `webhookUrl`/`signingSecret` keys), `process-lock.ts`, `errors.ts`, `types.ts` (AsyncLocalStorage correlation ID propagation).
-- **Config (`src/config/`):** `schema.ts` (`notifications`, `liveTests`, `SupabaseTarget.allowLiveTests`; **v0.5 M1 hardened:** optional `CheckConfig.envAllowlist` using shared `SAFE_ENV_VAR_NAME_REGEX` + `validateEnvAllowlistEntries` rejecting privileged names/duplicates, optional `GitConfig.stagingBranch`, optional `VercelConfig.stagingBranch`*), `loader.ts`, `project-registry.ts`.
-- **Storage (`src/storage/`):** `release-store-types.ts`, `release-store.ts` (`node:sqlite` WAL DB, `0o700`/`0o600`, append-only `release_events` incl. notification deliveries).
+- **Core (`src/core/`):** `command-runner.ts` (`gh` allowlisted; **v0.5 M1 hardened:** `EnvProfile` + `buildChildEnv`, centralized case-insensitive `classifyEnvVar` + `validateEnvAllowlistEntries`, `SAFE_ENV_VAR_NAME_REGEX`, SSH agent vars scoped strictly to `git`, Category C vars & wildcard `npm_config_*` removed from checks, proxy/CA vars moved to CLI profiles only), `cli-capabilities.ts`* (**v0.5 M3:** cached capability/version probes for `git`, `gh`, `vercel`, `supabase` via `SafeCommandRunner`, 5-min TTL keyed by executable identity, help-verified flags, no raw output/credentials cached), `parser-telemetry.ts`* (**v0.5 M3:** bounded deduplicated privacy-safe parser fallback telemetry tracker), `plan-integrity.ts`* (**v0.5 M2:** deterministic `canonicalizeJson`, SHA-256 `computePlanHash` / `verifyCanonicalPlanIntegrity`, salted `scrypt` `hashApprovalPhrase` / `timingSafeEqual` `verifyApprovalPhrase`), `path-validator.ts`, `url-validator.ts`, `safe-http.ts`, `secret-redactor.ts`, `process-lock.ts`, `errors.ts` (+`PLAN_CANCELLED`, `PLAN_INVALID_TRANSITION`, `PLAN_INTEGRITY_MISMATCH`, `PLAN_PROJECT_MISMATCH`), `types.ts`.
+- **Config (`src/config/`):** `schema.ts`, `loader.ts`, `project-registry.ts`.
+- **Storage (`src/storage/`):** `release-store-types.ts`, `release-store.ts` (`node:sqlite` WAL DB, `0o700`/`0o600`, **Schema v2***: `release_plans`, append-only `approval_audit` with `BEFORE UPDATE`/`BEFORE DELETE` triggers and deterministic `(plan_id, seq)`, atomic `claimPlanForExecution`, `transitionPlanStatus`, `expireStalePlans`, `reconcileInterruptedPlans`).
 - **Integrations (`src/integrations/`):** `git/` (**v0.5 M1 hardened:** `SAFE_GIT_BASE_CONFIG_ARGS` disables `core.fsmonitor`, `core.pager`, `diff.external`, `core.hooksPath`; `--no-textconv` on `diff`; `credential.helper=` disabled on non-network ops*), `github/` (extended with Actions REST/CLI + `github-actions-types.ts`*), `vercel/`, `supabase/`, `http/health-client.ts` (upgraded to `executeSafeHttpRequest`*).
 - **Providers (`src/providers/`):** `types.ts` (`NotificationEvent` + `NotificationDeliveryResult`*), `github-provider.ts`, `vercel-provider.ts`, `supabase-provider.ts`, `http-health-provider.ts`, `notification-provider.ts`, `notification-providers.ts`* (`WebhookNotificationProvider`, `DiscordNotificationProvider`, `SlackNotificationProvider`, `CompositeNotificationProvider`, HMAC-SHA256 signing & timing-safe verify).
 - **Services (`src/services/`):** `project`, `git`, `github`, `github-actions`*, `checks`, `deployment`, `deployment-intelligence`, `health`, `migration`, `monorepo`, `policy`, `profile`, `release` (correlation IDs + notification delivery events*), `release-history`, `rollback` (correlation IDs + `rollback_completed` notification*), `analytics`, `doctor`*.
-- **Tools (`src/tools/`):** **59 MCP tools** total (+7 GitHub Actions + `shipwright_doctor`*).
-- **Server (`src/server/`):** `create-server.ts` (`SHIPWRIGHT_VERSION = '0.4.0'`, project-aware notification routing), `register-tools.ts`, `register-resources.ts` (6 resources), `register-prompts.ts` (4 prompts).
+- **Tools (`src/tools/`):** **60 MCP tools** total (+`cancel_release_plan` in v0.5 M2).
+- **Server (`src/server/`):** `create-server.ts` (`SHIPWRIGHT_VERSION = '0.4.0'`, project-aware notification routing), `register-tools.ts`, `register-resources.ts` (**7 resources**: +`shipwright://projects/{project_id}/plans` in v0.5 M2), `register-prompts.ts` (4 prompts).
 - **Scripts (`scripts/`):** `generate-config-schema.mjs`*, `live-integration-test.mjs`*.
 - **Docs (`docs/` & root):** Public packaged docs: `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/PROVIDERS.md`, `docs/schemas/shipwright.config.schema.json`*. Repository-only (excluded from npm tarball): `V0_4_RELEASE_READINESS.md`*, `V0_5_ROADMAP.md`*, `docs/V0.4_RELEASE_READINESS.md`* (archived/sanitized stub), `docs/SECURITY_AUDIT_V0.4.md`*. Root `LICENSE`* (MIT, Copyright 2026 Biswajeet Das).
 
@@ -44,7 +44,9 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 | v0.3.0 | PASS — 16 files, 104/104 tests (51 tools, 6 resources, 4 prompts) |
 | v0.4.0 | PASS (local) — 21 files, 153/153 tests (59 tools, 6 resources, 4 prompts, schema check, `npm pack --dry-run`, security audit fixes) |
 | v0.4.0 + 3 Supabase fixes + hygiene pass | FROZEN (`main` @ `e55bd2b`) — 21 files, 160/160 tests, typecheck, build, schema check, `npm pack --dry-run` (`160` files, `170.7 kB` packed, anonymized fixtures, `LICENSE` included) |
-| v0.5 M1 + security hardening | PASS (local, uncommitted on `feat/v0.5-m1-reliability-foundation`) — 23 files, 210/210 tests (`3.10s`), typecheck, build, schema check (`34,445` bytes), `npm pack --dry-run` (`160` files, `176.8 kB` packed, `908.5 kB` unpacked, `forbiddenOrMap: []`) |
+| v0.5 M1 + security hardening | COMMITTED (`feat/v0.5-m1-reliability-foundation` @ `a78f324`) — 23 files, 210/210 tests, typecheck, build, schema check, `npm pack --dry-run` (`160` files, `176.8 kB` packed) |
+| v0.5 M2 (durable plans + approval audit) | PASS (local, combined with M3 commit on `feat/v0.5-m1-reliability-foundation`) — 24 files, 218/218 tests (`4.14s`), `60` tools, `7` resources, `4` prompts, SQLite schema v2, typecheck, build, schema check (`34,445` bytes), `npm pack --dry-run` (`162` files, `187.6 kB` packed, `972.3 kB` unpacked, `internalFiles: []`) |
+| v0.5 M3 (CLI resilience, golden fixtures, telemetry) | PASS (`feat/v0.5-m1-reliability-foundation`, combined M2+M3 commit) — 25 files, 227/227 tests (`3.66s`), `60` tools, `7` resources, `4` prompts, typecheck, build, schema check (`34,445` bytes), `npm pack --dry-run` (`166` files, `196.5 kB` packed, `1,006.7 kB` unpacked, `internalFiles: []`, `hasFixtures: false`) |
 
 ### Live vs Mocked Status
 - **Live verified (read-only / local):** Git CLI (`2.43.0`), `gh` CLI read-only (`github_inspect`, `github_list_workflows`), `vercel` CLI read-only (`vercel_inspect`, `vercel_list_deployments`), `supabase` CLI `3.8.0` read-only (`supabase_inspect`, `supabase_migration_plan` on `evolvr-preview` / `staging` — `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings, `hasDestructiveStatements: true`, `dryRunSucceeded: true`), npm registry read-only `npm view` (`E404` on `https://registry.npmjs.org/shipwright-mcp` — no public version published), Node 24 `node:sqlite` persistence & permissions, loopback HTTP health checks & webhooks (HMAC, retries, byte caps, POST redirect blocking), SSRF/DNS-pinning guards, policy non-bypass, monorepo BFS impact, analytics, schema generation/check, `shipwright_doctor`, spawned STDIO MCP protocol.
@@ -101,7 +103,53 @@ Persistent architectural and implementation context for **Shipwright MCP**.
   - `tests/integration/github-integration.test.ts` (mock runner helper `stripGitConfigArgs` skips leading `-c <k=v>` pairs; zero assertions weakened).
 - **Deferred (post-M1):** OS-level sandbox (`bwrap`/dedicated UID, M1-S01), process-group kill on timeout (M1-S06), `redactValue` recursion for non-string values under secret keys (M1-S07), `scripts/live-integration-test.mjs` env cleanup (M1-S09), URL query-param redaction (M1-S10 remainder), plus Roadmap M2–M5 (SQLite v2, durable plans, `approval_audit`, `cancel_release_plan`, CLI probes/golden fixtures, cross-layer diagnosis, DORA analytics).
 
+## v0.5 Milestone 2 Completed (2026-12-29, uncommitted on `feat/v0.5-m1-reliability-foundation`)
+
+- **Canonical plan hashing & salted `scrypt` approval verifiers (`src/core/plan-integrity.ts`):**
+  - `canonicalizeJson` recursively sorts object keys, omits `undefined`, preserves array order (execution order matters), and rejects non-finite numbers / non-JSON types.
+  - `computePlanHash` hashes execution-relevant fields only (`schemaVersion`, `projectId`, `target`, `deploymentStrategy`, `allowedOperations`, `supabaseTarget`, `requestedFunctions`, `git`, `snapshot`, `checks`, `vercel`, `migrationPlan`, `policy.blockers`) — excluding volatile `planId`/`createdAt`/`expiresAt`/`durationMs`/`approvalPhrase`.
+  - `verifyCanonicalPlanIntegrity` re-canonicalizes and compares SHA-256 digests with `crypto.timingSafeEqual`.
+  - `hashApprovalPhrase` stores a salted `scrypt` verifier (`N=16384, r=8, p=1`, 16-byte random salt, 32-byte key); plaintext phrases are returned once by `ship_project` and never persisted or logged. `verifyApprovalPhrase` validates parameter bounds and compares with `crypto.timingSafeEqual`.
+- **SQLite Schema v2 (`src/storage/release-store-types.ts`, `src/storage/release-store.ts`):**
+  - Transactional v1 -> v2 upgrade preserving all existing v1 rows (`releases`, `release_steps`, `release_events`, `health_checks`).
+  - Added `release_plans` (`plan_id`, `project_id`, `target`, `status`, `plan_hash`, `canonical_plan_json`, `plan_metadata_json`, `approval_verifier`, timestamps, `failure_reason`, `correlation_id`, `approved_by`).
+  - Added append-only `approval_audit` with deterministic per-plan `seq`, `UNIQUE(plan_id, seq)`, `FOREIGN KEY ... ON DELETE RESTRICT`, `BEFORE UPDATE`/`BEFORE DELETE` abort triggers, and forbidden-key stripping (`approvalPhrase`/`approvalVerifier`/`verifier`/`phrase` + `redactValue`).
+  - Validated state machine (`ALLOWED_PLAN_TRANSITIONS`): `DRAFT`, `AWAITING_APPROVAL`, `BLOCKED`, `APPROVED`, `EXECUTING`, `COMPLETED`, `FAILED`, `CANCELLED`, `EXPIRED`, `INTERRUPTED`.
+  - Atomic `BEGIN IMMEDIATE` `claimPlanForExecution` prevents duplicate/concurrent execution across connections.
+  - Read-only / safe local `reconcileInterruptedPlans` classifies orphaned `EXECUTING` plans as `known_succeeded`, `known_failed`, or `unknown` (`requiresManualReview: true`) without retrying remote operations.
+- **Durable `ReleaseService`, new tool & resource (`src/services/release-service.ts`, `src/tools/release-tools.ts`, `src/server/register-resources.ts`, `src/server/create-server.ts`):**
+  - `ReleaseService` now persists all plans in SQLite (no in-memory `Map` source of truth; tracks only `activePlanIds` for safe reconciliation), verifies canonical hash + salted `scrypt` phrase + snapshot drift before execution, adds `cancelPlan` (project-ownership validated, idempotent on `CANCELLED`, rejects `EXECUTING`/`COMPLETED`/`FAILED`/`EXPIRED`), `listPlans`, and `reconcileInterruptedPlans`.
+  - Added tool `cancel_release_plan` (**60 total tools**).
+  - Added resource template `shipwright://projects/{project_id}/plans` (**7 total resources**; bounded to 25, never returns approval phrases or verifiers).
+  - `actor` fields are explicitly documented as **attribution metadata, not authenticated identity**.
+  - **Append-only security note:** SQLite triggers prevent accidental/application-level modification or deletion of `approval_audit`, NOT tampering by an attacker with unrestricted write access to `shipwright.db`.
+- **Tests (`24/24` files, `218/218` tests passing):**
+  - Added `tests/unit/m2-durable-plans.test.ts` (`8` tests: canonical hashing & mutation detection, salted `scrypt` & malformed verifier rejection, v1->v2 migration preserving rows, transaction rollback, append-only triggers + forbidden-key stripping, restart persistence + tamper/transfer/replay rejection + full audit sequence, cross-connection concurrency + crash-recovery reconciliation, cross-project cancellation block).
+  - Updated `tests/unit/release-store.test.ts` (schema version `2`) and `tests/integration/mcp-protocol.test.ts` (`60` tools, `7` resources, restart survival of pending plan, `plans` resource redaction check, `cancel_release_plan` + idempotency + execution blocked).
+- **Remaining for M3+:** CLI capability/version probes, optional `--output-format json` negotiation on Supabase CLI `>= 3.8.0` + anonymized golden CLI fixtures, `parserFallbackUsed` telemetry (M3); cross-layer `deployment_diagnose` correlation, `error_fingerprint`, DORA metrics (M4); live verification matrix (M5); deferred security items (`M1-S01`, `M1-S06`, `M1-S07`, `M1-S09`, `M1-S10` query redaction).
+
+## v0.5 Milestone 3 Completed (2026-12-29, on `feat/v0.5-m1-reliability-foundation`)
+
+- **CLI version & capability detection (`src/core/cli-capabilities.ts`, `src/services/doctor-service.ts`):**
+  - Safe local `--version` and command-specific `--help` probes through `CommandRunner` (`timeoutMs: 5_000`, `shell: false`) for `git`, `gh`, `vercel`, and `supabase`.
+  - In-memory TTL cache (default 5 min) keyed by executable identity (`realpath`, inode, size, mtime); auto-invalidated when the resolved binary changes or TTL expires.
+  - Distinguishes `supported`, `unsupported`, `unavailable`, `unverified`, and `completeness: 'complete' | 'unverified'`. Never caches raw CLI output or credentials.
+  - Surfaced inside existing `shipwright_doctor` checks (`cli.git`, `cli.gh`, `cli.vercel`, `cli.supabase`) — zero new MCP tools (`60` tools, `7` resources, `4` prompts).
+- **Supabase output format negotiation (`src/integrations/supabase/supabase-client.ts`, `src/integrations/supabase/supabase-types.ts`):**
+  - Passes `--output-format json` for `supabase migration list` only when `CliCapabilityService` verifies support via `--help`.
+  - Automatically retries once without `--output-format` on unsupported-flag errors and clears the cached Supabase capability entry.
+  - Preserves all three prior parser fixes (4-digit sequential + 8–14 digit timestamp versions, preamble+JSON, plain & Markdown backtick-wrapped pipe tables) and keeps stderr strictly separate from stdout.
+  - Added `parseMigrationListWithTelemetry` and `listRemoteMigrationsDetailed` returning `{ parserUsed: 'json' | 'table' | 'fallback', fallbackOccurred, fallbackReason }` while keeping `parseMigrationListOutput` and `listRemoteMigrations` backward-compatible.
+- **Anonymized golden CLI fixtures (`tests/fixtures/cli/`):**
+  - Representative, deterministic, anonymized fixtures across `git/` (4 files), `gh/` (5 files), `vercel/` (5 files), and `supabase/` (7 files) — zero real project names, refs, usernames, paths, URLs, or tokens; excluded from npm tarball.
+- **Parser fallback telemetry (`src/core/parser-telemetry.ts`, `src/services/release-service.ts`, `src/services/doctor-service.ts`, `src/server/create-server.ts`):**
+  - Bounded, deduplicated ring buffer recording only `{ cli, version, command, preferredFormat, actualParser, fallbackOccurred, fallbackReason, timestamp }`. Sanitizes unsafe identifiers/versions and never stores raw stdout, stderr, env vars, tokens, DB URLs, or full command args.
+  - Listener failures never disrupt CLI or release execution.
+  - Persists bounded, deduplicated `parser_fallback` rows into existing `release_events` during active release execution (when `releases` row exists) and surfaces summaries via `telemetry.parser_fallbacks` in `shipwright_doctor`.
+- **Known limitation preserved:** `RollbackService` plans remain in memory (15-min TTL) and are not yet persisted in `release_plans`.
+- **Tests (`25/25` files, `227/227` tests passing):** Added `tests/unit/m3-cli-resilience.test.ts` (`9` tests) covering capability detection, caching/invalidation, unavailable/timeout/malformed handling, format negotiation & fallback, all 4 CLI golden fixture sets, anonymized `0001`–`0013` regression (`12` applied, `1` pending `0013_core_attributes_ledger.sql`, **6 findings** exclusively from `0013`), telemetry privacy/dedupe/listener isolation, `release_events` persistence, and `shipwright_doctor` surfacing. Fixed stale test title in `tests/integration/mcp-protocol.test.ts` (`59 tools, 6 resources` -> `60 tools, 7 resources`).
+
 ## Open Blockers / Pending External Work
-- M1 changes are uncommitted on `feat/v0.5-m1-reliability-foundation` (awaiting review before commit or M2).
+- M2 + M3 changes passed combined local acceptance on `feat/v0.5-m1-reliability-foundation` (committed as `feat: add durable release orchestration and CLI resilience`).
 - No Git tags or remotes configured yet; no push, publish, deploy, or live DB mutation performed.
 - Live mutating CLI paths and live Discord/Slack workspace delivery remain unverified.

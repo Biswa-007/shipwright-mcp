@@ -1,0 +1,20 @@
+{
+  "deployments": [
+    {
+      "uid": "dpl_sample0000000000000001",
+      "name": "sample-app",
+      "url": "sample-app-preview.example.com",
+      "state": "READY",
+      "target": "preview",
+      "created": 1768471200000
+    },
+    {
+      "uid": "dpl_sample0000000000000002",
+      "name": "sample-app",
+      "url": "sample-app.example.com",
+      "state": "READY",
+      "target": "production",
+      "created": 1768384800000
+    }
+  ]
+}

@@ -5,7 +5,9 @@ import type {
   PoliciesConfig,
   ReleaseProfileConfig
 } from '../config/schema.js';
+import { CliCapabilityService } from '../core/cli-capabilities.js';
 import { SafeCommandRunner, type CommandRunner } from '../core/command-runner.js';
+import { ParserTelemetryCollector } from '../core/parser-telemetry.js';
 import { ProjectLockManager } from '../core/process-lock.js';
 import { StderrLogger, type Logger } from '../core/types.js';
 import { GitClient } from '../integrations/git/git-client.js';
@@ -126,11 +128,13 @@ export function createShipwrightServices(
   const runner = options.runner ?? new SafeCommandRunner({ logger });
   const locks = new ProjectLockManager();
   const store = options.store ?? new ReleaseStore(':memory:');
+  const capabilityService = new CliCapabilityService({ runner });
+  const telemetry = new ParserTelemetryCollector();
 
   const git = new GitClient(runner);
   const github = new GitHubClient(runner);
   const vercel = new VercelClient(runner);
-  const supabase = new SupabaseClient(runner);
+  const supabase = new SupabaseClient(runner, { capabilityService, telemetry });
   const healthClient = options.healthClient ?? new HealthClient();
 
   const notifications =
@@ -221,6 +225,7 @@ export function createShipwrightServices(
     policyService,
     healthService,
     notifications,
+    telemetry,
     ...(options.planTtlMs !== undefined ? { planTtlMs: options.planTtlMs } : {})
   });
   const profileService = new ProfileService({
@@ -265,6 +270,8 @@ export function createShipwrightServices(
     runner,
     registry: options.registry,
     store,
+    capabilityService,
+    telemetry,
     logger
   });
 
@@ -327,7 +334,8 @@ export function createShipwrightServer(options: CreateShipwrightOptions): Shipwr
       gitService: services.gitService,
       historyService: services.historyService,
       intelligenceService: services.intelligenceService,
-      policyService: services.policyService
+      policyService: services.policyService,
+      releaseService: services.releaseService
     });
     registerAllPrompts(server);
     return server;

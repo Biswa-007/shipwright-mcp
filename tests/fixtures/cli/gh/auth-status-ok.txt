@@ -1,0 +1,5 @@
+github.com
+  ✓ Logged in to github.com account sample-user (keyring)
+  - Active account: true
+  - Git operations protocol: https
+  - Token scopes: 'repo', 'workflow'

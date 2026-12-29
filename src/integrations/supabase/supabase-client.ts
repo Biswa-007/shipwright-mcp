@@ -1,15 +1,19 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { SupabaseConfig } from '../../config/schema.js';
+import type { CliCapabilityService } from '../../core/cli-capabilities.js';
 import type { CommandRunner } from '../../core/command-runner.js';
 import { ErrorCodes, ShipwrightError } from '../../core/errors.js';
+import type { ParserTelemetryCollector } from '../../core/parser-telemetry.js';
 import { resolvePathWithinRoot } from '../../core/path-validator.js';
 import { redactSecrets } from '../../core/secret-redactor.js';
 import type {
   MigrationFinding,
   SupabaseInspection,
   SupabaseMigrationFile,
-  SupabaseMigrationListEntry
+  SupabaseMigrationListEntry,
+  SupabaseMigrationListParseResult,
+  SupabaseRemoteMigrationListResult
 } from './supabase-types.js';
 
 interface SqlRiskRule {
@@ -142,15 +146,33 @@ function normalizeMigrationTableCell(cell: string): string {
   return trimmed;
 }
 
-export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntry[] {
+function looksLikeJsonOutput(trimmed: string): boolean {
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return true;
+  }
+  return trimmed.split(/\r?\n/).some((line) => {
+    const t = line.trim();
+    return t.startsWith('{') || t.startsWith('[');
+  });
+}
+
+export function parseMigrationListWithTelemetry(
+  raw: string,
+  preferredFormat: 'json' | 'text' = 'text'
+): SupabaseMigrationListParseResult {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return [];
+    return {
+      entries: [],
+      parserUsed: 'fallback',
+      fallbackOccurred: true,
+      fallbackReason: 'empty_output'
+    };
   }
 
   const jsonRows = tryParseMigrationJson(trimmed);
   if (jsonRows !== null) {
-    return jsonRows
+    const entries = jsonRows
       .filter((r): r is Record<string, unknown> => r !== null && typeof r === 'object' && !Array.isArray(r))
       .map((r) => {
         const rawLocal = typeof r.local === 'string' ? r.local.trim() : '';
@@ -165,6 +187,13 @@ export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntr
         };
       })
       .filter((entry) => entry.local !== null || entry.remote !== null);
+
+    return {
+      entries,
+      parserUsed: 'json',
+      fallbackOccurred: false,
+      fallbackReason: null
+    };
   }
 
   const entries: SupabaseMigrationListEntry[] = [];
@@ -195,16 +224,52 @@ export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntr
     });
   }
 
-  return entries;
+  const sawMalformedJson = looksLikeJsonOutput(trimmed);
+  if (entries.length > 0) {
+    const fallbackOccurred = preferredFormat === 'json' || sawMalformedJson;
+    return {
+      entries,
+      parserUsed: 'table',
+      fallbackOccurred,
+      fallbackReason: fallbackOccurred
+        ? sawMalformedJson
+          ? 'malformed_json_table_fallback'
+          : 'json_unavailable_table_fallback'
+        : null
+    };
+  }
+
+  return {
+    entries: [],
+    parserUsed: 'fallback',
+    fallbackOccurred: true,
+    fallbackReason: sawMalformedJson ? 'malformed_json_output' : 'unrecognized_output_format'
+  };
 }
+
+export function parseMigrationListOutput(raw: string): SupabaseMigrationListEntry[] {
+  return parseMigrationListWithTelemetry(raw, 'text').entries;
+}
+
+const UNSUPPORTED_OUTPUT_FORMAT_ERROR_REGEX =
+  /\b(unknown flag|unknown shorthand flag|invalid option|unrecognized option|unexpected argument|unknown option|flag provided but not defined)\b.*output-format|\boutput-format\b.*\b(unknown|invalid|unrecognized|unsupported|not defined)\b/i;
 
 const SAFE_FUNCTION_NAME_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 
+export interface SupabaseClientOptions {
+  capabilityService?: CliCapabilityService | undefined;
+  telemetry?: ParserTelemetryCollector | undefined;
+}
+
 export class SupabaseClient {
   private readonly runner: CommandRunner;
+  private readonly capabilityService: CliCapabilityService | undefined;
+  private readonly telemetry: ParserTelemetryCollector | undefined;
 
-  constructor(runner: CommandRunner) {
+  constructor(runner: CommandRunner, options?: SupabaseClientOptions) {
     this.runner = runner;
+    this.capabilityService = options?.capabilityService;
+    this.telemetry = options?.telemetry;
   }
 
   public async checkCliAvailability(cwd: string): Promise<{ available: boolean; version?: string }> {
@@ -341,22 +406,49 @@ export class SupabaseClient {
     };
   }
 
-  public async listRemoteMigrations(
+  public async listRemoteMigrationsDetailed(
     repoRoot: string,
     projectRef: string,
     workdir: string
-  ): Promise<SupabaseMigrationListEntry[]> {
-    const args = ['migration', 'list', `--remote=${projectRef}`];
+  ): Promise<SupabaseRemoteMigrationListResult> {
+    const baseArgs = ['migration', 'list', `--remote=${projectRef}`];
     if (workdir && workdir !== 'supabase') {
-      args.push('--workdir', path.dirname(workdir) === '.' ? '.' : workdir);
+      baseArgs.push('--workdir', path.dirname(workdir) === '.' ? '.' : workdir);
     }
 
-    const res = await this.runner.run({
+    let supportsOutputFormatJson = false;
+    let cliVersion: string | null = null;
+    if (this.capabilityService) {
+      const cap = await this.capabilityService.detect('supabase', repoRoot);
+      cliVersion = cap.version;
+      supportsOutputFormatJson = cap.capabilities.migrationListOutputFormatJson === 'supported';
+    }
+
+    let preferredFormat: 'json' | 'text' = supportsOutputFormatJson ? 'json' : 'text';
+    let negotiatedArgs = supportsOutputFormatJson ? [...baseArgs, '--output-format', 'json'] : [...baseArgs];
+    let flagFallbackReason: string | null = null;
+
+    let res = await this.runner.run({
       executable: 'supabase',
-      args,
+      args: negotiatedArgs,
       cwd: repoRoot,
       timeoutMs: 60_000
     });
+
+    if (
+      supportsOutputFormatJson &&
+      res.exitCode !== 0 &&
+      UNSUPPORTED_OUTPUT_FORMAT_ERROR_REGEX.test(`${res.stderr}\n${res.stdout}`)
+    ) {
+      flagFallbackReason = 'unsupported_output_format_flag';
+      this.capabilityService?.clearCache('supabase');
+      res = await this.runner.run({
+        executable: 'supabase',
+        args: baseArgs,
+        cwd: repoRoot,
+        timeoutMs: 60_000
+      });
+    }
 
     if (res.exitCode !== 0) {
       throw new ShipwrightError({
@@ -367,7 +459,41 @@ export class SupabaseClient {
       });
     }
 
-    return parseMigrationListOutput(res.stdout);
+    // Keep stdout and stderr strictly separated: parse only stdout.
+    const parsed = parseMigrationListWithTelemetry(res.stdout, preferredFormat);
+    const fallbackOccurred = parsed.fallbackOccurred || flagFallbackReason !== null;
+    const fallbackReason = flagFallbackReason ?? parsed.fallbackReason;
+
+    if (this.telemetry) {
+      this.telemetry.record({
+        cli: 'supabase',
+        version: cliVersion,
+        command: 'migration.list',
+        preferredFormat,
+        actualParser: parsed.parserUsed,
+        fallbackOccurred,
+        fallbackReason
+      });
+    }
+
+    return {
+      entries: parsed.entries,
+      parserUsed: parsed.parserUsed,
+      fallbackOccurred,
+      fallbackReason,
+      preferredFormat,
+      cliVersion,
+      stderrPresent: res.stderr.trim().length > 0
+    };
+  }
+
+  public async listRemoteMigrations(
+    repoRoot: string,
+    projectRef: string,
+    workdir: string
+  ): Promise<SupabaseMigrationListEntry[]> {
+    const result = await this.listRemoteMigrationsDetailed(repoRoot, projectRef, workdir);
+    return result.entries;
   }
 
   public async dryRunDbPush(

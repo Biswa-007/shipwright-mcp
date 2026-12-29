@@ -1,0 +1,6 @@
+# branch.oid 0123456789abcdef0123456789abcdef01234567
+# branch.head feature/sample-change
+# branch.upstream origin/feature/sample-change
+# branch.ab +1 -0
+1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb src/example.ts
+? notes/draft.md
