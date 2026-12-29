@@ -2,6 +2,22 @@
 
 All notable changes to **Shipwright MCP** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Unified `shipwright-mcp` CLI (`src/cli/main.ts`):** Preserves default STDIO MCP server execution with zero `stdout` pollution while adding `serve`, `--help`, `--version`, `setup`, `init`, `doctor [--json]`, `config validate|show`, `project list|add|remove`, and `mcp-config list|show|install`.
+- **Safe Atomic Config Writer (`src/config/config-writer.ts`):** Reuses `ShipwrightConfigSchema` with temp-file + `fsync` + atomic rename, timestamped backups, `0700`/`0600` permissions on POSIX, idempotent project upsert, and safe registration-only removal.
+- **Interactive & Non-Interactive Setup Wizard (`src/cli/setup-wizard.ts`, `src/cli/project-discovery.ts`):** Environment/CLI/auth discovery, OS-specific optional CLI install guidance (never auto-installs), read-only project/Git/manifest discovery without assuming production branches or cloud refs, SQLite initialization, doctor run, and MCP client configuration.
+- **MCP Client Auto-Configuration (`src/cli/mcp-clients.ts`):** Adapters for `claude-desktop`, `cursor`, `vscode` (`servers` + `type: "stdio"`), and `windsurf`, preserving existing servers, creating backups, avoiding ephemeral `_npx` paths (`npx -y shipwright-mcp@<version>`), supporting `--dry-run`, and safely printing snippets for JSONC/invalid files instead of overwriting them.
+- **CLI Doctor Wrapper (`src/cli/doctor-command.ts`):** Reuses `DoctorService` as single source of truth, adds MCP client configuration status, and treats unused optional CLIs as non-fatal notices for minimal Node+Git installs.
+- **Fresh Consumer Tarball Smoke Test (`scripts/smoke-test-package.mjs`, `npm run test:package`):** Packs a real `.tgz`, audits entries against forbidden/internal/sensitive files, installs into an isolated consumer directory, exercises `--version`, `--help`, and `config validate`, and performs a raw line-by-line JSON-RPC STDIO handshake verifying zero non-protocol `stdout` output, `60` tools, `7` resources+templates, `4` prompts, `stderr` logs, and clean `SIGTERM` shutdown.
+- **Automated CI/CD Workflows (`.github/workflows/`):**
+  - `ci.yml`: Ubuntu Node `22.5.0` & `24` test/schema/build/pack/consumer smoke suite + macOS & Windows CLI portability smoke checks (SHA-pinned actions, `contents: read`).
+  - `release.yml`: Tag-triggered GitHub Release creation with strict semver, `origin/main` reachability, `package.json` match, `CHANGELOG.md` extraction, full validation gate, and idempotent non-overwrite check.
+  - `publish.yml`: npm Trusted Publishing via GitHub Actions OIDC (`id-token: write`, no static npm write tokens), Node/npm minimum verification, main-reachability check, duplicate-version skip, full gate, and `--access public` publish.
+- **One-Command Maintainer Release Orchestrator (`scripts/release.mjs`, `npm run release`):** Preflight checks, consistent version updates, sequential validation gate + diff secret scan, interactive confirmation (or `--non-interactive --yes`), annotated tag + push without force-push, and safe `--dry-run`.
+- **Documentation:** Added [docs/CLI.md](docs/CLI.md), [docs/INSTALLATION.md](docs/INSTALLATION.md), and [docs/PUBLISHING.md](docs/PUBLISHING.md); streamlined `README.md` around quick-start onboarding.
+
 ## [0.5.0] — 2026-12-29 (Reliability Foundation, Durable Plans, CLI Resilience & Intelligent Diagnosis)
 
 ### Added
