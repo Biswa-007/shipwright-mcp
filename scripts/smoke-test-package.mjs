@@ -208,29 +208,51 @@ async function runMcpStdioHandshake(binPath, env, expectedVersion) {
   });
 }
 
+function parseTarballArg(argv) {
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === '--tarball' && argv[i + 1]) {
+      return path.resolve(argv[i + 1]);
+    }
+    if (token.startsWith('--tarball=')) {
+      return path.resolve(token.slice('--tarball='.length));
+    }
+  }
+  return null;
+}
+
 async function main() {
   const pkgJson = JSON.parse(await fs.readFile(path.join(REPO_ROOT, 'package.json'), 'utf8'));
   const expectedVersion = pkgJson.version;
+  const externalTarball = parseTarballArg(process.argv.slice(2));
 
-  const packDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipwright-pack-'));
+  const packDir = externalTarball ? null : await fs.mkdtemp(path.join(os.tmpdir(), 'shipwright-pack-'));
   const consumerDir = await fs.mkdtemp(path.join(os.tmpdir(), 'shipwright-consumer-'));
 
   try {
-    // 1. Pack real npm tarball.
-    const { stdout: packOut } = await execFileAsync(
-      'npm',
-      ['pack', '--json', '--pack-destination', packDir],
-      { cwd: REPO_ROOT }
-    );
-    const packMeta = JSON.parse(packOut);
-    const filename = Array.isArray(packMeta) ? packMeta[0]?.filename : packMeta?.filename;
-    assert(typeof filename === 'string' && filename.endsWith('.tgz'), 'npm pack did not produce a .tgz filename.');
-    const tarballPath = path.join(packDir, filename);
+    // 1. Use provided tarball artifact (e.g., min-runtime CI job) or pack a fresh tarball.
+    let tarballPath;
+    let filename;
+    if (externalTarball) {
+      await fs.access(externalTarball);
+      tarballPath = externalTarball;
+      filename = path.basename(externalTarball);
+    } else {
+      const { stdout: packOut } = await execFileAsync(
+        'npm',
+        ['pack', '--json', '--pack-destination', packDir],
+        { cwd: REPO_ROOT }
+      );
+      const packMeta = JSON.parse(packOut);
+      filename = Array.isArray(packMeta) ? packMeta[0]?.filename : packMeta?.filename;
+      assert(typeof filename === 'string' && filename.endsWith('.tgz'), 'npm pack did not produce a .tgz filename.');
+      tarballPath = path.join(packDir, filename);
+    }
 
     // 2. Audit tarball entries strictly.
     const entries = await inspectTarballEntries(tarballPath);
 
-    // 3. Install packed tarball into an isolated consumer directory.
+    // 3. Install packed tarball (production dependencies only) into an isolated consumer directory.
     await fs.writeFile(
       path.join(consumerDir, 'package.json'),
       JSON.stringify({ name: 'shipwright-smoke-consumer', private: true, version: '1.0.0' }, null, 2)
@@ -238,7 +260,7 @@ async function main() {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     await execFileAsync(
       npmBin,
-      ['install', '--no-audit', '--no-fund', '--silent', tarballPath],
+      ['install', '--omit=dev', '--no-audit', '--no-fund', '--silent', tarballPath],
       { cwd: consumerDir }
     );
 
@@ -307,7 +329,9 @@ async function main() {
       )}\n`
     );
   } finally {
-    await fs.rm(packDir, { recursive: true, force: true });
+    if (packDir) {
+      await fs.rm(packDir, { recursive: true, force: true });
+    }
     await fs.rm(consumerDir, { recursive: true, force: true });
   }
 }

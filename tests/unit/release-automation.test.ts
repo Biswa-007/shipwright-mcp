@@ -44,7 +44,7 @@ async function makeFixtureRepo(overrides: {
         license: 'MIT',
         repository: { type: 'git', url: 'git+https://github.com/Biswa-007/shipwright-mcp.git' },
         bin: { 'shipwright-mcp': './dist/index.js' },
-        engines: { node: '>=22.5.0' },
+        engines: { node: '>=22.14.0' },
         files: ['dist']
       },
       null,
@@ -255,6 +255,9 @@ describe('Release orchestrator helpers & workflows', () => {
     const rel = await fs.readFile(path.join(REPO_ROOT, '.github', 'workflows', 'release.yml'), 'utf8');
     const pub = await fs.readFile(path.join(REPO_ROOT, '.github', 'workflows', 'publish.yml'), 'utf8');
 
+    const relScript = await fs.readFile(path.join(REPO_ROOT, 'scripts', 'release.mjs'), 'utf8');
+    const smokeScript = await fs.readFile(path.join(REPO_ROOT, 'scripts', 'smoke-test-package.mjs'), 'utf8');
+
     for (const content of [ci, rel, pub]) {
       const uses = [...content.matchAll(/uses:\s*([^\s]+)/g)].map((m) => m[1]);
       expect(uses.length).toBeGreaterThanOrEqual(2);
@@ -263,14 +266,61 @@ describe('Release orchestrator helpers & workflows', () => {
       }
       expect(content).not.toContain('NPM_TOKEN');
       expect(content).not.toContain('NODE_AUTH_TOKEN');
+      // Build MUST precede schema:check in every workflow.
+      const buildIdx = content.indexOf('npm run build');
+      const schemaIdx = content.indexOf('npm run schema:check');
+      expect(buildIdx).toBeGreaterThan(-1);
+      expect(schemaIdx).toBeGreaterThan(buildIdx);
     }
 
+    expect(relScript.indexOf("['build', 'npm'")).toBeGreaterThan(-1);
+    expect(relScript.indexOf("['schema:check', 'npm'")).toBeGreaterThan(relScript.indexOf("['build', 'npm'"));
+    expect(smokeScript).toContain('--omit=dev');
+    expect(smokeScript).toContain('--tarball');
+
     expect(ci).toContain('contents: read');
-    expect(ci).toContain("'22.5.0'");
+    expect(ci).toContain("'22.14.0'");
+    expect(ci).not.toContain("'22.5.0'");
+    expect(ci).toContain('min-runtime:');
     expect(ci).toContain('npm run test:package');
     expect(rel).toContain('contents: write');
     expect(rel).toContain('merge-base --is-ancestor');
     expect(pub).toContain('id-token: write');
     expect(pub).toContain('npm publish --access public');
+  });
+
+  it('reports actionable recovery guidance if pushing the tag fails', async () => {
+    const repo = await makeFixtureRepo();
+    const logs: string[] = [];
+    const res = await runReleaseWorkflow({
+      repoRoot: repo,
+      targetVersion: '0.6.0',
+      nonInteractive: true,
+      yes: true,
+      gateCommands: [['build', 'npm', ['run', 'build']]],
+      write: (msg: string) => logs.push(msg),
+      runCommand: async (cmd: string, args: string[], cwd: string) => {
+        if (cmd === 'npm' && args[0] === '--version') return { exitCode: 0, stdout: '11.19.1', stderr: '' };
+        if (cmd === 'npm' && args[0] === 'view') return { exitCode: 1, stdout: '', stderr: 'E404' };
+        if (cmd === 'npm' && args[0] === 'trust') return { exitCode: 1, stdout: '', stderr: 'unauth' };
+        if (cmd === 'gh') return { exitCode: 0, stdout: '{"defaultBranchRef":{"name":"main"},"visibility":"PUBLIC"}', stderr: '' };
+        if (cmd === 'npm') return { exitCode: 0, stdout: '', stderr: '' };
+        if (cmd === 'git' && args.includes('push') && args.some((a) => a.startsWith('refs/tags/'))) {
+          return { exitCode: 1, stdout: '', stderr: 'remote error' };
+        }
+        if (cmd === 'git' && args.includes('push')) return { exitCode: 0, stdout: '', stderr: '' };
+        try {
+          const { stdout } = await execFileAsync(cmd, args, { cwd });
+          return { exitCode: 0, stdout, stderr: '' };
+        } catch (e) {
+          const err = e as { code?: number; stdout?: string; stderr?: string };
+          return { exitCode: err.code ?? 1, stdout: err.stdout ?? '', stderr: err.stderr ?? '' };
+        }
+      }
+    });
+    expect(res.ok).toBe(false);
+    expect(res.failedStage).toBe('git_push_tag');
+    expect(logs.join('')).toContain('GIT PUSH TAG FAILED');
+    expect(logs.join('')).toContain('Do not recreate the tag');
   });
 });

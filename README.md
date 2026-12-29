@@ -118,7 +118,7 @@ Cancel before execution starts:
 
 ## Prerequisites & Platform Support
 
-- **Node.js `>= 22.5.0`** (tested on `v24.22.2`; uses built-in `node:sqlite`)
+- **Node.js `>= 22.14.0`** (tested on `v24.22.2` and CI-tested on `22.14.0`; uses unflagged built-in `node:sqlite`, Vitest 5, and aligns with npm Trusted Publishing)
 - **Git CLI** (tested on `2.43.0`)
 - Optional integrations: `gh` (`gh auth login`), `vercel` (`vercel login` or `VERCEL_TOKEN`), `supabase` (`supabase login` or `SUPABASE_ACCESS_TOKEN`).
 - **OS status:** Linux (Ubuntu) is the primary fully tested platform. macOS and Windows run CI build/CLI portability smoke checks (see [docs/INSTALLATION.md](docs/INSTALLATION.md)).

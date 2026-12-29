@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Node.js `>= 22.5.0`** (tested on `v24.22.2`; uses built-in `node:sqlite`).
+- **Node.js `>= 22.14.0`** (tested on `v24.22.2` and CI-tested on `22.14.0`; uses unflagged built-in `node:sqlite`, aligns with Vitest 5 and npm Trusted Publishing).
 - **Git** CLI (tested on `2.43.0` on Linux).
 - **Optional CLIs** (Shipwright works with only Node.js and Git when unused):
   - GitHub CLI (`gh`) for pull requests and GitHub Actions (`gh auth login`).
@@ -69,7 +69,7 @@ Shipwright verifies and supports these client configuration locations and format
 
 | Platform | Status |
 | --- | --- |
-| Linux (Ubuntu, Node 22.5.0 & 24) | Primary tested environment (full suite + live read-only CLI checks + package consumer test). |
+| Linux (Ubuntu, Node `22.14.0` & `24`) | Primary tested environment (full suite + `build` before `schema:check` + production `--omit=dev` tarball consumer test on `22.14.0` + live read-only CLI checks). |
 | macOS | CI portability checks (build + CLI flags); full live client/CLI matrix not yet verified on macOS. |
 | Windows | CI portability checks (build + CLI flags); POSIX file permissions (`0700`/`0600`) are best-effort no-ops on Windows; full test suite not yet verified on Windows. |
 

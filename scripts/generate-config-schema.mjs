@@ -1,11 +1,12 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { ShipwrightConfigSchema } from '../dist/config/schema.js';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
+const DIST_SCHEMA_PATH = path.join(REPO_ROOT, 'dist', 'config', 'schema.js');
 const OUTPUT_PATH = path.join(REPO_ROOT, 'docs', 'schemas', 'shipwright.config.schema.json');
 
 const DEFAULT_SCHEMA_URI = 'https://json-schema.org/draft/2020-12/schema';
@@ -14,7 +15,21 @@ const DEFAULT_TITLE = 'Shipwright MCP Configuration';
 const DEFAULT_DESCRIPTION =
   'JSON Schema for Shipwright MCP configuration files defining registered repositories, quality checks, Git/GitHub/Vercel/Supabase integrations, policies, release profiles, and notifications.';
 
-function buildSchemaJson() {
+async function loadShipwrightConfigSchema() {
+  try {
+    await fs.access(DIST_SCHEMA_PATH);
+  } catch {
+    const tscBin = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+    execFileSync(process.execPath, [tscBin, '-p', path.join(REPO_ROOT, 'tsconfig.json')], {
+      cwd: REPO_ROOT,
+      stdio: 'inherit'
+    });
+  }
+  const mod = await import(pathToFileURL(DIST_SCHEMA_PATH).href);
+  return mod.ShipwrightConfigSchema;
+}
+
+function buildSchemaJson(ShipwrightConfigSchema) {
   const generated = z.toJSONSchema(ShipwrightConfigSchema, { target: 'draft-2020-12' });
 
   const schemaValue = typeof generated.$schema === 'string' && generated.$schema.length > 0
@@ -44,7 +59,8 @@ function buildSchemaJson() {
 
 async function main() {
   const checkMode = process.argv.includes('--check');
-  const expected = buildSchemaJson();
+  const ShipwrightConfigSchema = await loadShipwrightConfigSchema();
+  const expected = buildSchemaJson(ShipwrightConfigSchema);
   const expectedBuf = Buffer.from(expected, 'utf8');
 
   if (checkMode) {

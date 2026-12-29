@@ -8,7 +8,7 @@ This document describes the automated CI/CD, GitHub Release, and npm Trusted Pub
 
 | Workflow | Trigger | Permissions | Purpose |
 | --- | --- | --- | --- |
-| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Pull requests to `main`; pushes to `main` and `feat/**` | `contents: read` | Ubuntu Node `22.5.0` & `24` test/schema/build/pack/consumer smoke suite + macOS & Windows CLI portability smoke checks. |
+| [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Pull requests to `main`; pushes to `main` and `feat/**` | `contents: read` | Ubuntu Node `22.14.0` & `24` test/build/schema/pack/consumer smoke suite, dedicated `min-runtime` production `--omit=dev` tarball check on Node `22.14.0`, plus macOS & Windows CLI portability smoke checks. |
 | [`.github/workflows/release.yml`](../.github/workflows/release.yml) | Tags `v*` | `contents: write` | Validates strict semver tag, `origin/main` reachability, `package.json` match, and `CHANGELOG.md` entry; runs full gate; creates GitHub Release (idempotent — skips if already published). |
 | [`.github/workflows/publish.yml`](../.github/workflows/publish.yml) | Tags `v*.*.*` | `contents: read`, `id-token: write` | Validates Node/npm minimums, tag, `origin/main` reachability, and version match; skips if version already on npm; runs full gate; publishes publicly via OIDC Trusted Publishing (no long-lived npm tokens). |
 

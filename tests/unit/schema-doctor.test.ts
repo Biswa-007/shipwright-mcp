@@ -218,7 +218,7 @@ describe('DoctorService diagnostics', () => {
       configPath,
       packageRoot: pkgRoot,
       cwd: workspace,
-      nodeVersion: '22.12.0',
+      nodeVersion: '22.14.0',
       env: {
         SHIPWRIGHT_STATE_DIR: stateDir,
         SHIPWRIGHT_TEST_WEBHOOK_URL: secretWebhook,
@@ -408,7 +408,7 @@ describe('DoctorService diagnostics', () => {
       configPath,
       packageRoot: pkgRoot,
       cwd: workspace,
-      nodeVersion: '22.12.0',
+      nodeVersion: '22.14.0',
       env: { SHIPWRIGHT_STATE_DIR: stateDir }
     });
 
@@ -450,7 +450,7 @@ describe('DoctorService diagnostics', () => {
       configPath: path.join(workspace, 'missing.json'),
       packageRoot: workspace,
       cwd: workspace,
-      nodeVersion: '22.12.0',
+      nodeVersion: '22.14.0',
       env: { SHIPWRIGHT_STATE_DIR: path.join(workspace, 'state') }
     });
 

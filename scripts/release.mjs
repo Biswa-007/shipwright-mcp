@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
@@ -200,18 +201,17 @@ export async function runReleasePreflight(options) {
     pushCheck('package.metadata', 'pass', `package.json metadata valid (${pkg.name}@${currentVersion}).`);
   }
 
-  // Node & npm compatibility (including OIDC Trusted Publishing recommendations).
+  // Node & npm compatibility (unflagged node:sqlite + Vitest 5 + OIDC trusted publishing require >=22.14.0).
   const nodeParts = process.versions.node.split('.').map(Number);
-  const nodeOk = nodeParts[0] > 22 || (nodeParts[0] === 22 && nodeParts[1] >= 5);
-  const nodeOidc = nodeParts[0] > 22 || (nodeParts[0] === 22 && nodeParts[1] >= 14);
+  const nodeOk = nodeParts[0] > 22 || (nodeParts[0] === 22 && nodeParts[1] >= 14);
   const npmVerRes = await runCmd('npm', ['--version'], repoRoot);
   const npmVerStr = npmVerRes.exitCode === 0 ? npmVerRes.stdout.trim() : 'unknown';
   const npmParts = npmVerStr.split('.').map(Number);
   const npmOidc = npmParts.length >= 3 && (npmParts[0] > 11 || (npmParts[0] === 11 && (npmParts[1] > 5 || (npmParts[1] === 5 && npmParts[2] >= 1))));
   if (!nodeOk) {
-    pushCheck('runtime.versions', 'fail', `Node ${process.versions.node} is below >=22.5.0.`);
-  } else if (!nodeOidc || !npmOidc) {
-    pushCheck('runtime.versions', 'warn', `Node ${process.versions.node} / npm ${npmVerStr} meets runtime minimum; Node >=22.14.0 and npm >=11.5.1 required for OIDC trusted publishing.`);
+    pushCheck('runtime.versions', 'fail', `Node ${process.versions.node} is below >=22.14.0.`);
+  } else if (!npmOidc) {
+    pushCheck('runtime.versions', 'warn', `Node ${process.versions.node} meets >=22.14.0; npm ${npmVerStr} is below >=11.5.1 required for OIDC trusted publishing.`);
   } else {
     pushCheck('runtime.versions', 'pass', `Node ${process.versions.node} / npm ${npmVerStr} support runtime and OIDC trusted publishing.`);
   }
@@ -389,7 +389,7 @@ function formatPreflightReport(preflight, targetVersion, dryRun) {
   lines.push('');
   lines.push('Release execution plan:');
   lines.push(`  1. Update version references (${preflight.currentVersion ?? '?'} -> ${targetVersion})`);
-  lines.push('  2. Run typecheck, schema:check, test, build, npm pack --dry-run, test:package, and diff secret scan');
+  lines.push('  2. Run typecheck, build, schema:check, test, npm pack --dry-run, test:package, and diff secret scan');
   lines.push(`  3. Commit: chore(release): v${targetVersion}`);
   lines.push(`  4. Create annotated tag: ${preflight.tagName}`);
   lines.push(`  5. Push main and refs/tags/${preflight.tagName} (no force-push)`);
@@ -435,14 +435,16 @@ export async function runReleaseWorkflow(options) {
     }
   }
 
-  const backups = new Map();
   const releaseDate = new Date().toISOString().slice(0, 10);
+  const backupDir = await fs.mkdtemp(path.join(os.tmpdir(), `shipwright-release-backup-${targetVersion}-`));
 
   try {
     for (const rel of preflight.plannedFiles) {
       const absPath = path.join(repoRoot, rel);
       const original = await fs.readFile(absPath, 'utf8');
-      backups.set(absPath, original);
+      const backupFile = path.join(backupDir, rel);
+      await fs.mkdir(path.dirname(backupFile), { recursive: true });
+      await fs.writeFile(backupFile, original, 'utf8');
       const updated = applyVersionUpdatesToText(rel, original, preflight.currentVersion, targetVersion, releaseDate);
       if (updated !== original) {
         await fs.writeFile(absPath, updated, 'utf8');
@@ -450,15 +452,15 @@ export async function runReleaseWorkflow(options) {
     }
   } catch (error) {
     write(`Failed during version preparation: ${error instanceof Error ? error.message : String(error)}\n`);
-    write('Original file contents remain backed up in-memory; inspect working tree before retrying.\n');
-    return { ok: false, dryRun: false, failedStage: 'version_prepare', preflight };
+    write(`Original file backups preserved at: ${backupDir}\n`);
+    return { ok: false, dryRun: false, failedStage: 'version_prepare', backupDir, preflight };
   }
 
   const gateCommands = options.gateCommands ?? [
     ['typecheck', 'npm', ['run', 'typecheck']],
+    ['build', 'npm', ['run', 'build']],
     ['schema:check', 'npm', ['run', 'schema:check']],
     ['test', 'npm', ['test']],
-    ['build', 'npm', ['run', 'build']],
     ['pack:dry-run', 'npm', ['pack', '--dry-run']],
     ['test:package', 'npm', ['run', 'test:package']]
   ];
@@ -468,39 +470,52 @@ export async function runReleaseWorkflow(options) {
     const res = await runCmd(cmd, args, repoRoot);
     if (res.exitCode !== 0) {
       write(`GATE FAILED [${stage}]: ${res.stderr.trim() || res.stdout.trim()}\n`);
-      write('Stopping immediately before commit, tag, or push. Modified files are preserved for inspection.\n');
-      return { ok: false, dryRun: false, failedStage: stage, preflight };
+      write(`Stopping immediately before commit, tag, or push. Original backups: ${backupDir}\n`);
+      return { ok: false, dryRun: false, failedStage: stage, backupDir, preflight };
     }
   }
 
   const secretCheck = await scanDiffForSecrets(repoRoot, runCmd);
   if (!secretCheck.ok) {
     write(`SECURITY CHECK FAILED: ${secretCheck.message}\n`);
-    return { ok: false, dryRun: false, failedStage: 'secret_scan', preflight };
+    write(`Original backups preserved at: ${backupDir}\n`);
+    return { ok: false, dryRun: false, failedStage: 'secret_scan', backupDir, preflight };
   }
 
   // Stage, commit, annotate tag, push main and tag (never force-push).
   const addRes = await runCmd('git', ['add', ...preflight.plannedFiles], repoRoot);
   if (addRes.exitCode !== 0) {
-    return { ok: false, dryRun: false, failedStage: 'git_add', preflight };
+    write(`GIT ADD FAILED: ${addRes.stderr.trim() || addRes.stdout.trim()}\nOriginal backups: ${backupDir}\n`);
+    return { ok: false, dryRun: false, failedStage: 'git_add', backupDir, preflight };
   }
   const commitRes = await runCmd('git', ['commit', '-m', `chore(release): v${targetVersion}`], repoRoot);
   if (commitRes.exitCode !== 0) {
-    return { ok: false, dryRun: false, failedStage: 'git_commit', preflight };
+    write(`GIT COMMIT FAILED: ${commitRes.stderr.trim() || commitRes.stdout.trim()}\nOriginal backups: ${backupDir}\n`);
+    return { ok: false, dryRun: false, failedStage: 'git_commit', backupDir, preflight };
   }
   const tagRes = await runCmd('git', ['tag', '-a', preflight.tagName, '-m', `Shipwright MCP ${preflight.tagName}`], repoRoot);
   if (tagRes.exitCode !== 0) {
-    return { ok: false, dryRun: false, failedStage: 'git_tag', preflight };
+    write(`GIT TAG FAILED: ${tagRes.stderr.trim() || tagRes.stdout.trim()}\nCommit exists locally; inspect git log before retrying.\n`);
+    return { ok: false, dryRun: false, failedStage: 'git_tag', backupDir, preflight };
   }
   const pushMainRes = await runCmd('git', ['-c', 'credential.helper=!gh auth git-credential', 'push', 'origin', 'main'], repoRoot);
   if (pushMainRes.exitCode !== 0) {
-    return { ok: false, dryRun: false, failedStage: 'git_push_main', preflight };
+    write(
+      `GIT PUSH MAIN FAILED: ${pushMainRes.stderr.trim() || pushMainRes.stdout.trim()}\n` +
+      `Recovery: Local commit and annotated tag ${preflight.tagName} exist. Do not re-run release script or force-push; resolve auth/remote divergence and push main + refs/tags/${preflight.tagName} manually.\n`
+    );
+    return { ok: false, dryRun: false, failedStage: 'git_push_main', backupDir, preflight };
   }
   const pushTagRes = await runCmd('git', ['-c', 'credential.helper=!gh auth git-credential', 'push', 'origin', `refs/tags/${preflight.tagName}`], repoRoot);
   if (pushTagRes.exitCode !== 0) {
-    return { ok: false, dryRun: false, failedStage: 'git_push_tag', preflight };
+    write(
+      `GIT PUSH TAG FAILED: ${pushTagRes.stderr.trim() || pushTagRes.stdout.trim()}\n` +
+      `Recovery: main is pushed and local tag ${preflight.tagName} exists. Do not recreate the tag; retry strictly with: git push origin refs/tags/${preflight.tagName}\n`
+    );
+    return { ok: false, dryRun: false, failedStage: 'git_push_tag', backupDir, preflight };
   }
 
+  await fs.rm(backupDir, { recursive: true, force: true });
   write(`Release ${preflight.tagName} pushed! Monitor GitHub Actions:\n`);
   write(`  gh run list --limit 5\n`);
   write(`  https://github.com/Biswa-007/shipwright-mcp/releases/tag/${preflight.tagName}\n`);

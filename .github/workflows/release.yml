@@ -94,9 +94,9 @@ jobs:
         if: steps.existing.outputs.exists == 'false'
         run: |
           npm run typecheck
+          npm run build
           npm run schema:check
           npm test
-          npm run build
           npm pack --dry-run
           npm run test:package
 
