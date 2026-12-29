@@ -734,7 +734,7 @@ describe('M3.4 — Parser fallback telemetry, privacy, release_events & doctor s
       telemetry,
       packageRoot: pkgRoot,
       cwd: repoDir,
-      nodeVersion: '22.12.0',
+      nodeVersion: '22.14.0',
       env: { SHIPWRIGHT_STATE_DIR: stateDir }
     });
     const report = await doctor.runDiagnostics();

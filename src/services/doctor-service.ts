@@ -15,7 +15,7 @@ import { resolveStateDbPath, type ReleaseStore } from '../storage/release-store.
 const CLI_TIMEOUT_MS = 5_000;
 const MIN_NODE_MAJOR = 20;
 const RECOMMENDED_NODE_MAJOR = 22;
-const RECOMMENDED_NODE_MINOR = 5;
+const RECOMMENDED_NODE_MINOR = 14;
 
 const DEFAULT_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -251,7 +251,7 @@ export class DoctorService {
         label: 'Node.js Runtime',
         status: 'unverified',
         message: `Unable to parse Node.js version "${this.nodeVersion}".`,
-        suggestion: 'Ensure Node.js 22.5.0 or newer is installed.',
+        suggestion: 'Ensure Node.js 22.14.0 or newer is installed.',
         details: { version: this.nodeVersion }
       };
     }

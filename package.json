@@ -34,8 +34,11 @@
     "!dist/**/*.map",
     "examples",
     "docs/ARCHITECTURE.md",
+    "docs/CLI.md",
     "docs/CONFIGURATION.md",
+    "docs/INSTALLATION.md",
     "docs/PROVIDERS.md",
+    "docs/PUBLISHING.md",
     "docs/SECURITY.md",
     "docs/schemas/shipwright.config.schema.json",
     "README.md",
@@ -43,7 +46,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.14.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"import('node:fs').then(f=>f.chmodSync('dist/index.js',0o755))\"",
@@ -55,6 +58,8 @@
     "test:live:discover": "node scripts/live-integration-test.mjs",
     "test:live:readonly": "node scripts/live-integration-test.mjs --mode=read-only",
     "test:live:staging": "node scripts/live-integration-test.mjs --mode=staging-mutate",
+    "test:package": "node scripts/smoke-test-package.mjs",
+    "release": "node scripts/release.mjs",
     "start": "node dist/index.js"
   },
   "dependencies": {
