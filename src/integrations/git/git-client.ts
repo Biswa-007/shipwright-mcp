@@ -207,7 +207,7 @@ const NULL_DEVICE = process.platform === 'win32' ? 'NUL' : '/dev/null';
  * Neutralize repository-local Git config keys that can execute arbitrary programs
  * during Shipwright operations (fsmonitor, pager, external diff, hooks).
  */
-const SAFE_GIT_BASE_CONFIG_ARGS: readonly string[] = [
+export const SAFE_GIT_BASE_CONFIG_ARGS: readonly string[] = [
   '-c',
   'core.fsmonitor=false',
   '-c',
