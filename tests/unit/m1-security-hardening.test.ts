@@ -41,17 +41,21 @@ describe('M1-S02: SSH agent and IPC socket isolation', () => {
     SSH_AGENT_PID: '99999',
     GPG_AGENT_INFO: '/tmp/synthetic-gpg.sock:0:1',
     DBUS_SESSION_BUS_ADDRESS: 'unix:path=/tmp/synthetic-dbus',
+    XDG_RUNTIME_DIR: '/tmp/synthetic-xdg-runtime',
     HTTPS_PROXY: 'http://proxy.internal:8080',
     NODE_EXTRA_CA_CERTS: '/tmp/fake-ca.pem'
   };
 
-  it('strips SSH_AUTH_SOCK, SSH_AGENT_PID, GPG_AGENT_INFO, DBUS, and proxy/CA vars from checks and non-Git CLIs', () => {
+  it('strips SSH_AUTH_SOCK, SSH_AGENT_PID, GPG_AGENT_INFO, DBUS/XDG_RUNTIME_DIR, and proxy/CA vars appropriately per profile', () => {
     for (const exe of ['npm', 'node', 'vitest', 'gh', 'vercel', 'supabase'] as const) {
       const env = buildChildEnv({ executable: exe, parentEnv: fakeEnv });
       expect(env.SSH_AUTH_SOCK, `${exe} SSH_AUTH_SOCK`).toBeUndefined();
       expect(env.SSH_AGENT_PID, `${exe} SSH_AGENT_PID`).toBeUndefined();
       expect(env.GPG_AGENT_INFO, `${exe} GPG_AGENT_INFO`).toBeUndefined();
-      expect(env.DBUS_SESSION_BUS_ADDRESS, `${exe} DBUS`).toBeUndefined();
+      if (exe !== 'supabase') {
+        expect(env.DBUS_SESSION_BUS_ADDRESS, `${exe} DBUS`).toBeUndefined();
+        expect(env.XDG_RUNTIME_DIR, `${exe} XDG_RUNTIME_DIR`).toBeUndefined();
+      }
     }
 
     // Check profile also excludes proxy/CA vars; CLI profiles retain them.
@@ -64,12 +68,104 @@ describe('M1-S02: SSH agent and IPC socket isolation', () => {
       expect(cliEnv.NODE_EXTRA_CA_CERTS).toBe(fakeEnv.NODE_EXTRA_CA_CERTS);
     }
 
-    // Trusted Git profile keeps SSH agent access (not GPG/DBus).
+    // Trusted Git profile keeps SSH agent access (not GPG/DBus/XDG_RUNTIME_DIR).
     const gitEnv = buildChildEnv({ executable: 'git', parentEnv: fakeEnv });
     expect(gitEnv.SSH_AUTH_SOCK).toBe(fakeEnv.SSH_AUTH_SOCK);
     expect(gitEnv.SSH_AGENT_PID).toBe(fakeEnv.SSH_AGENT_PID);
     expect(gitEnv.GPG_AGENT_INFO).toBeUndefined();
     expect(gitEnv.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(gitEnv.XDG_RUNTIME_DIR).toBeUndefined();
+  });
+
+  it('allows DBUS_SESSION_BUS_ADDRESS and XDG_RUNTIME_DIR strictly on supabase profile for Linux OS keyring auth', () => {
+    const base = { PATH: '/usr/bin:/bin', HOME: '/tmp/fake-home', LANG: 'en_US.UTF-8' };
+    const synthDbus = 'unix:path=/tmp/synthetic-keyring-bus';
+    const synthXdg = '/tmp/synthetic-run-user';
+
+    // Supabase with only DBUS set
+    const sbDbusOnly = buildChildEnv({
+      executable: 'supabase',
+      parentEnv: { ...base, DBUS_SESSION_BUS_ADDRESS: synthDbus }
+    });
+    expect(sbDbusOnly.DBUS_SESSION_BUS_ADDRESS).toBe(synthDbus);
+    expect(sbDbusOnly.XDG_RUNTIME_DIR).toBeUndefined();
+
+    // Supabase with only XDG_RUNTIME_DIR set
+    const sbXdgOnly = buildChildEnv({
+      executable: 'supabase',
+      parentEnv: { ...base, XDG_RUNTIME_DIR: synthXdg }
+    });
+    expect(sbXdgOnly.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(sbXdgOnly.XDG_RUNTIME_DIR).toBe(synthXdg);
+
+    // Supabase with both set (retains keyring vars, still strips SSH/GPG and unrelated CLI tokens)
+    const sbBoth = buildChildEnv({
+      executable: 'supabase',
+      parentEnv: {
+        ...base,
+        DBUS_SESSION_BUS_ADDRESS: synthDbus,
+        XDG_RUNTIME_DIR: synthXdg,
+        SSH_AUTH_SOCK: '/tmp/synthetic-ssh.sock',
+        SSH_AGENT_PID: '12345',
+        GPG_AGENT_INFO: '/tmp/synthetic-gpg.sock:0:1',
+        GH_TOKEN: 'ghp_SYNTHETIC_TOKEN_0000000000000000',
+        VERCEL_TOKEN: 'vcp_SYNTHETIC_TOKEN_0000000000000000',
+        SHIPWRIGHT_WEBHOOK_SECRET: 'synthetic-webhook-secret'
+      }
+    });
+    expect(sbBoth.DBUS_SESSION_BUS_ADDRESS).toBe(synthDbus);
+    expect(sbBoth.XDG_RUNTIME_DIR).toBe(synthXdg);
+    expect(sbBoth.SSH_AUTH_SOCK).toBeUndefined();
+    expect(sbBoth.SSH_AGENT_PID).toBeUndefined();
+    expect(sbBoth.GPG_AGENT_INFO).toBeUndefined();
+    expect(sbBoth.GH_TOKEN).toBeUndefined();
+    expect(sbBoth.VERCEL_TOKEN).toBeUndefined();
+    expect(sbBoth.SHIPWRIGHT_WEBHOOK_SECRET).toBeUndefined();
+
+    // Supabase when both are absent
+    const sbAbsent = buildChildEnv({ executable: 'supabase', parentEnv: base });
+    expect(sbAbsent.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(sbAbsent.XDG_RUNTIME_DIR).toBeUndefined();
+    expect(sbAbsent.PATH).toBe(base.PATH);
+
+    // Check, git, gh, vercel must exclude both even when present
+    for (const exe of ['npm', 'git', 'gh', 'vercel'] as const) {
+      const env = buildChildEnv({
+        executable: exe,
+        parentEnv: { ...base, DBUS_SESSION_BUS_ADDRESS: synthDbus, XDG_RUNTIME_DIR: synthXdg }
+      });
+      expect(env.DBUS_SESSION_BUS_ADDRESS, `${exe} must drop DBUS_SESSION_BUS_ADDRESS`).toBeUndefined();
+      expect(env.XDG_RUNTIME_DIR, `${exe} must drop XDG_RUNTIME_DIR`).toBeUndefined();
+    }
+
+    // Custom check.envAllowlist and extraEnv cannot override exclusion
+    expect(validateEnvAllowlistEntries(['DBUS_SESSION_BUS_ADDRESS'])).not.toEqual([]);
+    expect(validateEnvAllowlistEntries(['XDG_RUNTIME_DIR'])).not.toEqual([]);
+    expect(
+      CheckConfigSchema.safeParse({
+        id: 'test-check',
+        executable: 'npm',
+        args: ['test'],
+        envAllowlist: ['DBUS_SESSION_BUS_ADDRESS']
+      }).success
+    ).toBe(false);
+    expect(
+      CheckConfigSchema.safeParse({
+        id: 'test-check',
+        executable: 'npm',
+        args: ['test'],
+        envAllowlist: ['XDG_RUNTIME_DIR']
+      }).success
+    ).toBe(false);
+    const checkBypass = buildChildEnv({
+      executable: 'npm',
+      envProfile: 'check',
+      parentEnv: { ...base, DBUS_SESSION_BUS_ADDRESS: synthDbus, XDG_RUNTIME_DIR: synthXdg },
+      envAllowlist: ['DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR'],
+      extraEnv: { DBUS_SESSION_BUS_ADDRESS: synthDbus, XDG_RUNTIME_DIR: synthXdg }
+    });
+    expect(checkBypass.DBUS_SESSION_BUS_ADDRESS).toBeUndefined();
+    expect(checkBypass.XDG_RUNTIME_DIR).toBeUndefined();
   });
 
   it('prevents spawned check subprocesses from inheriting a synthetic SSH_AUTH_SOCK', async () => {

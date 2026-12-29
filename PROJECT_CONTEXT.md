@@ -7,7 +7,7 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **Project:** `shipwright-mcp` v0.5.0 (expanded v0.1.0 -> v0.2.0 -> v0.3.0 -> v0.4.0 -> v0.5.0)
 - **Type:** Multi-project STDIO Model Context Protocol (MCP) developer operations platform.
 - **Runtime:** Node.js `v24.22.2` (`engines.node >= 22.5.0`, built-in `node:sqlite`), ESM, strict TypeScript `5.9.3`.
-- **Git:** v0.4.0 frozen on `main` at `e55bd2b`; v0.5 published on `origin/feat/v0.5-m1-reliability-foundation`: M1 (`79ede25`), M2+M3 (`fe06a68`), M4 (`1eac08f`), M5 (`a4e0682`). *(Pre-publication history was rewritten once to replace a synthetic `sk_test_` test canary in `tests/unit/m1-env-isolation-staging.test.ts` with `'synthetic-stripe-secret-value'` for GitHub Push Protection.)* Remote `origin` → `https://github.com/Biswa-007/shipwright-mcp.git` (`PUBLIC`).
+- **Git:** `main` is the GitHub default branch (promoted from `feat/v0.5-m1-reliability-foundation` at `8fe92e7`, followed by the Supabase OS-keyring fix commit). Published milestones: v0.4.0 (`e55bd2b`), M1 (`79ede25`), M2+M3 (`fe06a68`), M4 (`1eac08f`), M5 (`a4e0682`), docs alignment (`8fe92e7`). Remote `origin` → `https://github.com/Biswa-007/shipwright-mcp.git` (`PUBLIC`).
 - **Config:** `SHIPWRIGHT_CONFIG` -> `$XDG_CONFIG_HOME/shipwright/config.json` -> `~/.config/shipwright/config.json` (JSON Schema: `docs/schemas/shipwright.config.schema.json`).
 - **State DB:** `SHIPWRIGHT_STATE_DIR/shipwright.db` -> `$XDG_STATE_HOME/shipwright/shipwright.db` -> `~/.local/state/shipwright/shipwright.db`.
 
@@ -49,10 +49,12 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 | v0.5 M3 (CLI resilience, golden fixtures, telemetry) | PUBLISHED (`fe06a68`, combined M2+M3) — 25 files, 227/227 tests (`3.66s`), `60` tools, `7` resources, `4` prompts, typecheck, build, schema check (`34,445` bytes), `npm pack --dry-run` (`166` files, `196.5 kB` packed, `1,006.7 kB` unpacked, `internalFiles: []`, `hasFixtures: false`) |
 | v0.5 M4 (cross-layer diagnosis, fingerprints, DORA, Schema v3) | PUBLISHED (`1eac08f`) — 26 files, 234/234 tests (`3.67s`), SQLite schema v3, typecheck, build, schema check |
 | v0.5 M5 (v0.5.0 release candidate + GitHub publication) | PUBLISHED (`a4e0682`) — 26 files, 234/234 tests (`3.89s`), typecheck, build, schema check, `npm pack --dry-run` (`168` files, `213,976` B packed, `internalFiles: []`, `hasFixtures: false`) |
+| v0.5.0 docs alignment & `main` promotion | PUBLISHED (`8fe92e7`) — `12` docs + `package.json`, `41/41` links valid, `main` fast-forwarded and set as default branch |
+| v0.5.0 Supabase keyring fix | PASS (26/26 files, `235/235` tests, `3.89s`, live read-only MCP `supabase_migration_plan` on `staging`: `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings [`1` destructive, `5` warnings], `dryRunSucceeded: true`, `supabase:json` with `0` fallbacks) |
 
 ### Live vs Mocked Status
 - **Live verified (read-only / local):** Git CLI (`2.43.0`), `gh` CLI read-only (`github_inspect`, `github_list_workflows`), `vercel` CLI read-only (`vercel_inspect`, `vercel_list_deployments`), `supabase` CLI `3.8.0` read-only (`supabase_inspect`, `supabase_migration_plan` on `evolvr-preview` / `staging` — `12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings, `hasDestructiveStatements: true`, `dryRunSucceeded: true`), npm registry read-only `npm view` (`E404` on `https://registry.npmjs.org/shipwright-mcp` — no public version published), Node 24 `node:sqlite` persistence & permissions, loopback HTTP health checks & webhooks (HMAC, retries, byte caps, POST redirect blocking), SSRF/DNS-pinning guards, policy non-bypass, monorepo BFS impact, analytics, schema generation/check, `shipwright_doctor`, spawned STDIO MCP protocol.
-- **Not yet verified live:** Mutating external CLI paths (push, deploy, apply migrations, function deploy, workflow dispatch/cancel, rollback), live Discord/Slack workspace delivery, and v0.5.0 live `supabase_migration_plan` in this shell session (`SUPABASE_ACCESS_TOKEN` is unset here — `supabase_inspect` and `CliCapabilityService` passed `complete` on `3.8.0`, remote dry-run returned `Access token not provided`).
+- **Not yet verified live:** Mutating external CLI paths (push, deploy, apply migrations, function deploy, workflow dispatch/cancel, rollback) and live Discord/Slack workspace delivery. *(v0.5.0 live read-only `supabase_migration_plan` on `staging` is now verified via OS-keyring auth after scoping `DBUS_SESSION_BUS_ADDRESS`/`XDG_RUNTIME_DIR` strictly to `PROFILE_ENV_ALLOWLIST.supabase`.)*
 
 ## Bug Fixes & Regressions Resolved
 
@@ -161,6 +163,11 @@ Persistent architectural and implementation context for **Shipwright MCP**.
 - **GitHub publication:** `origin` configured to `https://github.com/Biswa-007/shipwright-mcp.git` (`PUBLIC`, owned by `Biswa-007`). Replaced the synthetic `sk_test_` canary in `tests/unit/m1-env-isolation-staging.test.ts` with `'synthetic-stripe-secret-value'` (preserving `expect(checkEnv.STRIPE_SECRET_KEY).toBeUndefined()`) and rewrote the unpublished pre-publication commits to satisfy GitHub Push Protection without exceptions. Published `feat/v0.5-m1-reliability-foundation` at `a4e0682`.
 - **Documentation & metadata audit:** Updated `README.md`, `CHANGELOG.md`, `V0_5_ROADMAP.md`, `docs/ARCHITECTURE.md`, `docs/SECURITY.md`, `docs/CONFIGURATION.md`, `docs/PROVIDERS.md`, historical audit banners/path redactions (`M1_SECURITY_AUDIT.md`, `V0_4_RELEASE_READINESS.md`, `docs/SECURITY_AUDIT_V0.4.md`), and added `repository`/`homepage`/`bugs` to `package.json`.
 
+- **Supabase Linux OS-keyring regression (post-`8fe92e7` v0.5.0 release-gate fix):**
+  - **Root cause:** M1-S02 excluded `DBUS_SESSION_BUS_ADDRESS` and `XDG_RUNTIME_DIR` from all `EnvProfile`s including `supabase`, causing `supabase 3.8.0` authenticated via Linux Secret Service / D-Bus (`supabase login`, no `SUPABASE_ACCESS_TOKEN` env var) to fail with `Access token not provided` inside `SafeCommandRunner` (`applied: 0, pending: 13, findings: 80, dryRunSucceeded: false`).
+  - **Fix:** Added `XDG_RUNTIME_DIR` alongside `DBUS_SESSION_BUS_ADDRESS` in `PRIVILEGED_ENV_EXACT` (blocking `check.envAllowlist` / `CheckConfigSchema` / `extraEnv` overrides) and allowed both strictly in `PROFILE_ENV_ALLOWLIST.supabase`. Kept excluded from `check`, `git`, `gh`, and `vercel`. Note: permits `supabase` CLI to reach the user's OS keyring; does **not** create an OS sandbox.
+  - **Verification:** Added focused regression test covering all 11 matrix cases in `tests/unit/m1-security-hardening.test.ts` (`26/26` files, `235/235` tests passing), plus live read-only MCP `supabase_migration_plan` (`12` applied, `1` pending `0013_core_attributes_ledger.sql`, `6` findings [`1` destructive, `5` warnings], `dryRunSucceeded: true`, `supabase:json` `fallbackCount: 0`).
+
 ## Open Blockers / Pending External Work
-- Not yet merged to `main`, tagged `v0.5.0`, released on GitHub, or published to npm.
-- Live mutating CLI paths, live Discord/Slack deliveries, and v0.5.0 live `supabase_migration_plan` (in shells without `SUPABASE_ACCESS_TOKEN`) remain unverified.
+- Not yet tagged `v0.5.0`, released on GitHub, or published to npm (`npm whoami` requires login).
+- Live mutating CLI paths and live Discord/Slack deliveries remain unverified.

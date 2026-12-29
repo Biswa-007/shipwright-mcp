@@ -124,6 +124,7 @@ const PRIVILEGED_ENV_EXACT: ReadonlySet<string> = new Set([
   'SSH_AGENT_PID',
   'GPG_AGENT_INFO',
   'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_RUNTIME_DIR',
   'NPM_CONFIG_USERCONFIG',
   'NPM_CONFIG_GLOBALCONFIG',
   'NODE_OPTIONS'
@@ -339,7 +340,10 @@ const PROFILE_ENV_ALLOWLIST: Record<EnvProfile, ReadonlySet<string>> = {
   supabase: new Set([
     ...CLI_NETWORK_ENV_KEYS,
     'SUPABASE_ACCESS_TOKEN',
-    'SUPABASE_DB_PASSWORD'
+    'SUPABASE_DB_PASSWORD',
+    // Required strictly for Supabase CLI Linux Secret Service / D-Bus OS-keyring auth (`supabase login`).
+    'DBUS_SESSION_BUS_ADDRESS',
+    'XDG_RUNTIME_DIR'
   ])
 };
 
