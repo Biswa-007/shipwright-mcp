@@ -9,11 +9,9 @@
   - Vercel CLI (`vercel`) for deployments and logs (`vercel login` or `VERCEL_TOKEN`).
   - Supabase CLI (`supabase`) for migrations and edge functions (`supabase login` or `SUPABASE_ACCESS_TOKEN`).
 
-> **Note:** `shipwright-mcp` is not yet published to the public npm registry. The `npx` and global `npm install -g` commands below become active after the first npm bootstrap publication described in [PUBLISHING.md](PUBLISHING.md). Until then, install from a local clone or packed tarball.
+## Quick Start
 
-## Quick Start (After npm Publication)
-
-One-command guided setup:
+One-command guided setup from npm (stable `latest` channel):
 
 ```bash
 npx -y shipwright-mcp@latest setup
@@ -26,9 +24,15 @@ npm install -g shipwright-mcp
 shipwright-mcp setup
 ```
 
+For prerelease builds published under the `next` dist-tag:
+
+```bash
+npx -y shipwright-mcp@next setup
+```
+
 After setup finishes, restart or refresh your MCP client.
 
-## Install From Source (Available Now)
+## Install From Source (Optional / Local Development)
 
 ```bash
 git clone https://github.com/Biswa-007/shipwright-mcp.git
