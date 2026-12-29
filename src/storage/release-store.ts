@@ -10,6 +10,7 @@ import {
   ALLOWED_PLAN_TRANSITIONS,
   type ApprovalAuditEventType,
   type ApprovalAuditRecord,
+  type ErrorFingerprintRecord,
   type HealthHistoryRecord,
   type InterruptedPlanOutcome,
   type InterruptedPlanReconciliationItem,
@@ -23,7 +24,10 @@ import {
   type PublicReleasePlanSummary,
   type ReleaseEventRecord,
   type ReleaseHistoryFilter,
-  type ReleaseStepRecord
+  type ReleaseStepRecord,
+  type RetentionPruneOptions,
+  type RetentionPruneResult,
+  type TelemetryRetentionTable
 } from './release-store-types.js';
 
 const MAX_SHORT_FIELD_LENGTH = 256;
@@ -59,6 +63,11 @@ export type ReleaseUpdatePatch = {
   verificationHealthy?: boolean | null | undefined;
   verificationSummary?: string | null | undefined;
   correlationId?: string | null | undefined;
+  errorFingerprint?: string | null | undefined;
+  commitTimestamp?: string | null | undefined;
+  incidentConfirmed?: boolean | null | undefined;
+  incidentStartedAt?: string | null | undefined;
+  recoveredAt?: string | null | undefined;
 };
 
 interface Migration {
@@ -221,6 +230,38 @@ const MIGRATIONS: readonly Migration[] = [
         SELECT RAISE(ABORT, 'approval_audit is append-only');
       END;
     `
+  },
+  {
+    version: 3,
+    name: 'error_fingerprints_and_dora_metadata',
+    sql: `
+      ALTER TABLE releases ADD COLUMN error_fingerprint TEXT;
+      ALTER TABLE releases ADD COLUMN commit_timestamp TEXT;
+      ALTER TABLE releases ADD COLUMN incident_confirmed INTEGER CHECK (incident_confirmed IN (0, 1) OR incident_confirmed IS NULL);
+      ALTER TABLE releases ADD COLUMN incident_started_at TEXT;
+      ALTER TABLE releases ADD COLUMN recovered_at TEXT;
+
+      CREATE INDEX idx_releases_correlation_id ON releases(correlation_id);
+      CREATE INDEX idx_releases_error_fingerprint ON releases(error_fingerprint);
+      CREATE INDEX idx_releases_failure_category ON releases(failure_category);
+      CREATE INDEX idx_releases_failure_integration ON releases(failure_integration);
+
+      CREATE TABLE error_fingerprints (
+        fingerprint TEXT PRIMARY KEY CHECK (length(fingerprint) = 64),
+        provider TEXT NOT NULL,
+        category TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        error_code TEXT,
+        normalized_message TEXT NOT NULL,
+        occurrence_count INTEGER NOT NULL DEFAULT 1,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        related_release_ids_json TEXT NOT NULL DEFAULT '[]'
+      );
+
+      CREATE INDEX idx_error_fingerprints_provider_last_seen ON error_fingerprints(provider, last_seen_at DESC);
+      CREATE INDEX idx_error_fingerprints_last_seen ON error_fingerprints(last_seen_at DESC);
+    `
   }
 ];
 
@@ -248,7 +289,37 @@ interface ReleaseRow {
   verification_healthy: number | null;
   verification_summary: string | null;
   correlation_id: string | null;
+  error_fingerprint: string | null;
+  commit_timestamp: string | null;
+  incident_confirmed: number | null;
+  incident_started_at: string | null;
+  recovered_at: string | null;
 }
+
+interface ErrorFingerprintRow {
+  fingerprint: string;
+  provider: string;
+  category: string;
+  stage: string;
+  error_code: string | null;
+  normalized_message: string;
+  occurrence_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+  related_release_ids_json: string;
+}
+
+const PRESERVED_RELEASE_EVENT_TYPES: readonly string[] = [
+  'release_started',
+  'release_succeeded',
+  'release_failed',
+  'rollback_executed'
+];
+const MAX_RETENTION_BATCH_SIZE = 1_000;
+const DEFAULT_RETENTION_BATCH_SIZE = 500;
+const DEFAULT_RETENTION_DAYS = 90;
+const MAX_FINGERPRINT_RELATED_RELEASES = 50;
+const SHA256_HEX_REGEX = /^[0-9a-f]{64}$/;
 
 interface ReleaseStepRow {
   id: number;
@@ -600,7 +671,27 @@ function mapReleaseRow(row: ReleaseRow): PersistedReleaseRecord {
     failureIntegration: row.failure_integration,
     verificationHealthy: row.verification_healthy === null ? null : row.verification_healthy === 1,
     verificationSummary: row.verification_summary,
-    correlationId: row.correlation_id
+    correlationId: row.correlation_id,
+    errorFingerprint: row.error_fingerprint ?? null,
+    commitTimestamp: row.commit_timestamp ?? null,
+    incidentConfirmed: row.incident_confirmed === null ? null : row.incident_confirmed === 1,
+    incidentStartedAt: row.incident_started_at ?? null,
+    recoveredAt: row.recovered_at ?? null
+  };
+}
+
+function mapErrorFingerprintRow(row: ErrorFingerprintRow): ErrorFingerprintRecord {
+  return {
+    fingerprint: row.fingerprint,
+    provider: row.provider,
+    category: row.category,
+    stage: row.stage,
+    errorCode: row.error_code,
+    normalizedMessage: row.normalized_message,
+    occurrenceCount: row.occurrence_count,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    relatedReleaseIds: parseJsonStringArray(row.related_release_ids_json)
   };
 }
 
@@ -823,7 +914,12 @@ export class ReleaseStore {
       failureIntegration: sanitizeOptionalText(record.failureIntegration, MAX_SHORT_FIELD_LENGTH),
       verificationHealthy: record.verificationHealthy,
       verificationSummary: sanitizeOptionalText(record.verificationSummary, MAX_SUMMARY_LENGTH),
-      correlationId: sanitizeOptionalText(record.correlationId, MAX_SHORT_FIELD_LENGTH)
+      correlationId: sanitizeOptionalText(record.correlationId, MAX_SHORT_FIELD_LENGTH),
+      errorFingerprint: sanitizeOptionalText(record.errorFingerprint, 64),
+      commitTimestamp: record.commitTimestamp ?? null,
+      incidentConfirmed: record.incidentConfirmed ?? null,
+      incidentStartedAt: record.incidentStartedAt ?? null,
+      recoveredAt: record.recoveredAt ?? null
     };
 
     try {
@@ -834,8 +930,9 @@ export class ReleaseStore {
             requested_operations_json, profile_name, started_at, finished_at, duration_ms,
             deployment_id, deployment_url, deployment_state, supabase_target,
             applied_migrations_json, error_code, error_message, failure_category,
-            failure_integration, verification_healthy, verification_summary, correlation_id
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            failure_integration, verification_healthy, verification_summary, correlation_id,
+            error_fingerprint, commit_timestamp, incident_confirmed, incident_started_at, recovered_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           sanitized.releaseId,
@@ -860,7 +957,16 @@ export class ReleaseStore {
           sanitized.failureIntegration,
           sanitized.verificationHealthy === null ? null : sanitized.verificationHealthy ? 1 : 0,
           sanitized.verificationSummary,
-          sanitized.correlationId
+          sanitized.correlationId,
+          sanitized.errorFingerprint ?? null,
+          sanitized.commitTimestamp ?? null,
+          sanitized.incidentConfirmed === null || sanitized.incidentConfirmed === undefined
+            ? null
+            : sanitized.incidentConfirmed
+              ? 1
+              : 0,
+          sanitized.incidentStartedAt ?? null,
+          sanitized.recoveredAt ?? null
         );
       return sanitized;
     } catch (error) {
@@ -933,6 +1039,21 @@ export class ReleaseStore {
     }
     if (patch.correlationId !== undefined) {
       push('correlation_id', sanitizeOptionalText(patch.correlationId, MAX_SHORT_FIELD_LENGTH));
+    }
+    if (patch.errorFingerprint !== undefined) {
+      push('error_fingerprint', sanitizeOptionalText(patch.errorFingerprint, 64));
+    }
+    if (patch.commitTimestamp !== undefined) {
+      push('commit_timestamp', patch.commitTimestamp);
+    }
+    if (patch.incidentConfirmed !== undefined) {
+      push('incident_confirmed', patch.incidentConfirmed === null ? null : patch.incidentConfirmed ? 1 : 0);
+    }
+    if (patch.incidentStartedAt !== undefined) {
+      push('incident_started_at', patch.incidentStartedAt);
+    }
+    if (patch.recoveredAt !== undefined) {
+      push('recovered_at', patch.recoveredAt);
     }
 
     try {
@@ -1099,6 +1220,22 @@ export class ReleaseStore {
       conditions.push('status = ?');
       params.push(filter.status);
     }
+    if (filter?.correlationId !== undefined) {
+      conditions.push('correlation_id = ?');
+      params.push(filter.correlationId);
+    }
+    if (filter?.errorFingerprint !== undefined) {
+      conditions.push('error_fingerprint = ?');
+      params.push(filter.errorFingerprint);
+    }
+    if (filter?.provider !== undefined) {
+      conditions.push('failure_integration = ?');
+      params.push(filter.provider);
+    }
+    if (filter?.failureCategory !== undefined) {
+      conditions.push('failure_category = ?');
+      params.push(filter.failureCategory);
+    }
     if (filter?.since !== undefined) {
       conditions.push('started_at >= ?');
       params.push(normalizeDateBound(filter.since, 'since'));
@@ -1110,11 +1247,15 @@ export class ReleaseStore {
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
     const limit = normalizeLimit(filter?.limit);
-    params.push(limit);
+    const offset =
+      filter?.offset !== undefined && Number.isFinite(filter.offset)
+        ? Math.max(0, Math.trunc(filter.offset))
+        : 0;
+    params.push(limit, offset);
 
     try {
       const rows = this.db
-        .prepare(`SELECT * FROM releases ${whereClause} ORDER BY started_at DESC, rowid DESC LIMIT ?`)
+        .prepare(`SELECT * FROM releases ${whereClause} ORDER BY started_at DESC, rowid DESC LIMIT ? OFFSET ?`)
         .all(...params) as unknown as ReleaseRow[];
       return rows.map(mapReleaseRow);
     } catch (error) {
@@ -1768,6 +1909,301 @@ export class ReleaseStore {
       });
     } catch (error) {
       throw wrapStorageError(error, 'Failed to reconcile interrupted release plans');
+    }
+  }
+
+  public recordErrorFingerprint(input: {
+    fingerprint: string;
+    provider: string;
+    category: string;
+    stage: string;
+    errorCode?: string | null | undefined;
+    normalizedMessage: string;
+    releaseId?: string | null | undefined;
+    seenAt?: string | undefined;
+  }): ErrorFingerprintRecord {
+    this.assertOpen();
+    if (!SHA256_HEX_REGEX.test(input.fingerprint)) {
+      throw new ShipwrightError({
+        code: ErrorCodes.VALIDATION_ERROR,
+        message: 'Error fingerprint must be a 64-character lowercase SHA-256 hex digest.',
+        recoverable: true
+      });
+    }
+    const provider = sanitizeText(input.provider, 64);
+    const category = sanitizeText(input.category, 64);
+    const stage = sanitizeText(input.stage, 64);
+    const errorCode = sanitizeOptionalText(input.errorCode, 64);
+    const normalizedMessage = sanitizeText(input.normalizedMessage, MAX_SUMMARY_LENGTH);
+    const seenAt = input.seenAt ?? new Date().toISOString();
+    const releaseId = input.releaseId ? requireNonEmptyId(input.releaseId, 'releaseId') : null;
+
+    try {
+      return this.runInTransaction(() => {
+        const existing = this.db
+          .prepare('SELECT * FROM error_fingerprints WHERE fingerprint = ?')
+          .get(input.fingerprint) as ErrorFingerprintRow | undefined;
+
+        if (!existing) {
+          const related = releaseId ? [releaseId] : [];
+          this.db
+            .prepare(
+              `INSERT INTO error_fingerprints (
+                fingerprint, provider, category, stage, error_code, normalized_message,
+                occurrence_count, first_seen_at, last_seen_at, related_release_ids_json
+              ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)`
+            )
+            .run(
+              input.fingerprint,
+              provider,
+              category,
+              stage,
+              errorCode,
+              normalizedMessage,
+              seenAt,
+              seenAt,
+              JSON.stringify(related)
+            );
+        } else {
+          const related = parseJsonStringArray(existing.related_release_ids_json);
+          if (releaseId && !related.includes(releaseId)) {
+            related.push(releaseId);
+          }
+          const boundedRelated = related.slice(-MAX_FINGERPRINT_RELATED_RELEASES);
+          const firstSeen = existing.first_seen_at <= seenAt ? existing.first_seen_at : seenAt;
+          const lastSeen = existing.last_seen_at >= seenAt ? existing.last_seen_at : seenAt;
+          this.db
+            .prepare(
+              `UPDATE error_fingerprints
+               SET occurrence_count = occurrence_count + 1,
+                   first_seen_at = ?,
+                   last_seen_at = ?,
+                   related_release_ids_json = ?
+               WHERE fingerprint = ?`
+            )
+            .run(firstSeen, lastSeen, JSON.stringify(boundedRelated), input.fingerprint);
+        }
+
+        const updated = this.db
+          .prepare('SELECT * FROM error_fingerprints WHERE fingerprint = ?')
+          .get(input.fingerprint) as unknown as ErrorFingerprintRow;
+        return mapErrorFingerprintRow(updated);
+      });
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to record error fingerprint "${input.fingerprint}"`);
+    }
+  }
+
+  public getErrorFingerprint(fingerprint: string): ErrorFingerprintRecord | null {
+    this.assertOpen();
+    if (!SHA256_HEX_REGEX.test(fingerprint)) {
+      return null;
+    }
+    try {
+      const row = this.db
+        .prepare('SELECT * FROM error_fingerprints WHERE fingerprint = ?')
+        .get(fingerprint) as ErrorFingerprintRow | undefined;
+      return row ? mapErrorFingerprintRow(row) : null;
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to load error fingerprint "${fingerprint}"`);
+    }
+  }
+
+  public listErrorFingerprints(limit?: number): ErrorFingerprintRecord[] {
+    this.assertOpen();
+    const bounded = normalizeLimit(limit);
+    try {
+      const rows = this.db
+        .prepare('SELECT * FROM error_fingerprints ORDER BY last_seen_at DESC LIMIT ?')
+        .all(bounded) as unknown as ErrorFingerprintRow[];
+      return rows.map(mapErrorFingerprintRow);
+    } catch (error) {
+      throw wrapStorageError(error, 'Failed to list error fingerprints');
+    }
+  }
+
+  public findReleasesForCorrelation(input: {
+    projectId: string;
+    deploymentId?: string | null | undefined;
+    commitSha?: string | null | undefined;
+    branch?: string | null | undefined;
+    limit?: number | undefined;
+  }): PersistedReleaseRecord[] {
+    this.assertOpen();
+    requireNonEmptyId(input.projectId, 'projectId');
+    const clauses: string[] = [];
+    const params: SQLInputValue[] = [input.projectId];
+
+    if (input.deploymentId) {
+      clauses.push('deployment_id = ?');
+      params.push(input.deploymentId);
+    }
+    if (input.commitSha) {
+      clauses.push('commit_sha = ?');
+      params.push(input.commitSha);
+    }
+    if (input.branch) {
+      clauses.push('source_branch = ?');
+      params.push(input.branch);
+    }
+    if (clauses.length === 0) {
+      return [];
+    }
+
+    const bounded = Math.min(normalizeLimit(input.limit ?? 10), 25);
+    params.push(bounded);
+
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM releases
+           WHERE project_id = ? AND (${clauses.join(' OR ')})
+           ORDER BY started_at DESC, rowid DESC
+           LIMIT ?`
+        )
+        .all(...params) as unknown as ReleaseRow[];
+      return rows.map(mapReleaseRow);
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to query correlated releases for "${input.projectId}"`);
+    }
+  }
+
+  public listHealthChecksByDeployment(
+    projectId: string,
+    deploymentId: string,
+    limit?: number
+  ): HealthHistoryRecord[] {
+    this.assertOpen();
+    requireNonEmptyId(projectId, 'projectId');
+    requireNonEmptyId(deploymentId, 'deploymentId');
+    const bounded = Math.min(normalizeLimit(limit ?? 20), 50);
+    try {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM health_checks
+           WHERE project_id = ? AND deployment_id = ?
+           ORDER BY checked_at DESC, id DESC
+           LIMIT ?`
+        )
+        .all(projectId, deploymentId, bounded) as unknown as HealthCheckRow[];
+      return rows.map(mapHealthRow);
+    } catch (error) {
+      throw wrapStorageError(error, `Failed to load health checks for deployment "${deploymentId}"`);
+    }
+  }
+
+  /**
+   * Bounded, transactional retention pruning strictly for eligible operational telemetry.
+   * Defaults to dryRun=true.
+   *
+   * NEVER deletes:
+   * - `approval_audit` (append-only audit trail)
+   * - `release_plans` (essential release plan history)
+   * - `releases` / `release_steps` (core release integrity records)
+   * - core lifecycle `release_events` (`release_started`, `release_succeeded`, `release_failed`, `rollback_executed`)
+   */
+  public pruneTelemetry(options: RetentionPruneOptions = {}): RetentionPruneResult {
+    this.assertOpen();
+    const dryRun = options.dryRun ?? true;
+    const retentionDays =
+      options.retentionDays !== undefined && Number.isFinite(options.retentionDays)
+        ? Math.max(1, Math.trunc(options.retentionDays))
+        : DEFAULT_RETENTION_DAYS;
+    const batchSize =
+      options.batchSize !== undefined && Number.isFinite(options.batchSize)
+        ? Math.min(Math.max(1, Math.trunc(options.batchSize)), MAX_RETENTION_BATCH_SIZE)
+        : DEFAULT_RETENTION_BATCH_SIZE;
+    const eligibleSet = new Set<TelemetryRetentionTable>(
+      options.eligibleTypes && options.eligibleTypes.length > 0
+        ? options.eligibleTypes.filter(
+            (t): t is TelemetryRetentionTable => t === 'release_events' || t === 'health_checks'
+          )
+        : ['release_events', 'health_checks']
+    );
+    const eligibleTypes = Array.from(eligibleSet);
+
+    const nowMs = options.nowIso ? Date.parse(options.nowIso) : Date.now();
+    if (!Number.isFinite(nowMs)) {
+      throw new ShipwrightError({
+        code: ErrorCodes.VALIDATION_ERROR,
+        message: `Invalid nowIso timestamp for retention pruning: "${options.nowIso ?? ''}".`,
+        recoverable: true
+      });
+    }
+    const cutoffIso = new Date(nowMs - retentionDays * 86_400_000).toISOString();
+
+    const candidateCounts: Record<TelemetryRetentionTable, number> = {
+      release_events: 0,
+      health_checks: 0
+    };
+    const deletedCounts: Record<TelemetryRetentionTable, number> = {
+      release_events: 0,
+      health_checks: 0
+    };
+
+    const preservedPlaceholders = PRESERVED_RELEASE_EVENT_TYPES.map(() => '?').join(', ');
+
+    try {
+      return this.runInTransaction(() => {
+        if (eligibleSet.has('release_events')) {
+          const countRow = this.db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM release_events
+               WHERE created_at < ? AND event_type NOT IN (${preservedPlaceholders})`
+            )
+            .get(cutoffIso, ...PRESERVED_RELEASE_EVENT_TYPES) as { cnt: number };
+          candidateCounts.release_events = countRow.cnt;
+
+          if (!dryRun && countRow.cnt > 0) {
+            const delRes = this.db
+              .prepare(
+                `DELETE FROM release_events WHERE id IN (
+                  SELECT id FROM release_events
+                  WHERE created_at < ? AND event_type NOT IN (${preservedPlaceholders})
+                  ORDER BY created_at ASC, id ASC
+                  LIMIT ?
+                )`
+              )
+              .run(cutoffIso, ...PRESERVED_RELEASE_EVENT_TYPES, batchSize);
+            deletedCounts.release_events = Number(delRes.changes);
+          }
+        }
+
+        if (eligibleSet.has('health_checks')) {
+          const countRow = this.db
+            .prepare('SELECT COUNT(*) AS cnt FROM health_checks WHERE checked_at < ?')
+            .get(cutoffIso) as { cnt: number };
+          candidateCounts.health_checks = countRow.cnt;
+
+          if (!dryRun && countRow.cnt > 0) {
+            const delRes = this.db
+              .prepare(
+                `DELETE FROM health_checks WHERE id IN (
+                  SELECT id FROM health_checks
+                  WHERE checked_at < ?
+                  ORDER BY checked_at ASC, id ASC
+                  LIMIT ?
+                )`
+              )
+              .run(cutoffIso, batchSize);
+            deletedCounts.health_checks = Number(delRes.changes);
+          }
+        }
+
+        return {
+          dryRun,
+          cutoffIso,
+          retentionDays,
+          batchSize,
+          eligibleTypes,
+          preservedAuditTables: ['approval_audit', 'release_plans', 'releases', 'release_steps'],
+          preservedEventTypes: [...PRESERVED_RELEASE_EVENT_TYPES],
+          candidateCounts,
+          deletedCounts
+        };
+      });
+    } catch (error) {
+      throw wrapStorageError(error, 'Failed to prune operational telemetry');
     }
   }
 

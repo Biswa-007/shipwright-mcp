@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import type { ProjectRegistry } from '../config/project-registry.js';
 import { ErrorCodes, ShipwrightError, toShipwrightError } from '../core/errors.js';
+import { computeErrorFingerprint } from '../core/error-fingerprint.js';
 import type { ParserTelemetryCollector } from '../core/parser-telemetry.js';
 import { resolveExistingDirectory } from '../core/path-validator.js';
 import type { ProjectLockManager } from '../core/process-lock.js';
@@ -65,9 +66,21 @@ export interface ReleaseHistoryWriter {
         | 'failureIntegration'
         | 'verificationHealthy'
         | 'verificationSummary'
+        | 'errorFingerprint'
+        | 'commitTimestamp'
       >
     >
   ): void;
+  recordErrorFingerprint?(input: {
+    fingerprint: string;
+    provider: string;
+    category: string;
+    stage: string;
+    errorCode?: string | null | undefined;
+    normalizedMessage: string;
+    releaseId?: string | null | undefined;
+    seenAt?: string | undefined;
+  }): unknown;
   addStep(step: ReleaseStepRecord): void;
   appendEvent(event: ReleaseEventRecord): void;
   createReleasePlan(
@@ -1058,6 +1071,16 @@ export class ReleaseService {
       try {
 
       if (this.store) {
+        let commitTimestamp: string | null = null;
+        if (currentSnapshot.headOid) {
+          try {
+            const projectRoot = await resolveExistingDirectory(project.path, `Project "${plan.projectId}" path`);
+            const logEntries = await this.git.getLog(projectRoot, { limit: 1, ref: currentSnapshot.headOid });
+            commitTimestamp = logEntries[0]?.authoredAt ?? null;
+          } catch {
+            commitTimestamp = null;
+          }
+        }
         this.store.createRelease({
           releaseId: plan.planId,
           projectId: plan.projectId,
@@ -1081,7 +1104,8 @@ export class ReleaseService {
           failureIntegration: null,
           verificationHealthy: null,
           verificationSummary: null,
-          correlationId
+          correlationId,
+          commitTimestamp
         });
         this.store.appendEvent({
           releaseId: plan.planId,
@@ -1363,6 +1387,16 @@ export class ReleaseService {
                   : 'checks'
           : null;
 
+        const computedFingerprint = failedError
+          ? computeErrorFingerprint({
+              provider: failureIntegration ?? 'unknown',
+              category: failedError.code,
+              stage: failedError.failedOperation ?? 'execution',
+              errorCode: failedError.code,
+              message: failedError.message
+            })
+          : null;
+
         this.store.updateRelease(plan.planId, {
           status: status as PersistedReleaseStatus,
           finishedAt: completedAtIso,
@@ -1376,8 +1410,26 @@ export class ReleaseService {
           failureCategory: failedError?.code ?? null,
           failureIntegration,
           verificationHealthy,
-          verificationSummary
+          verificationSummary,
+          errorFingerprint: computedFingerprint?.fingerprint ?? null
         });
+
+        if (computedFingerprint && this.store.recordErrorFingerprint) {
+          try {
+            this.store.recordErrorFingerprint({
+              fingerprint: computedFingerprint.fingerprint,
+              provider: computedFingerprint.provider,
+              category: computedFingerprint.category,
+              stage: computedFingerprint.stage,
+              errorCode: computedFingerprint.errorCode,
+              normalizedMessage: computedFingerprint.normalizedMessage,
+              releaseId: plan.planId,
+              seenAt: completedAtIso
+            });
+          } catch {
+            // Fingerprint indexing must never mask the primary release outcome.
+          }
+        }
 
         for (let idx = 0; idx < executedSteps.length; idx += 1) {
           const s = executedSteps[idx]!;

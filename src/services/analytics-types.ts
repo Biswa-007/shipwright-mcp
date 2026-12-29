@@ -1,3 +1,32 @@
+export type MetricStatus = 'AVAILABLE' | 'ZERO' | 'UNKNOWN' | 'UNAVAILABLE' | 'INSUFFICIENT_DATA';
+
+export type MetricConfidence = 'HIGH' | 'MEDIUM' | 'LOW' | 'NONE';
+
+export interface DoraMetricEnvelope {
+  value: number | null;
+  unit: string;
+  status: MetricStatus;
+  aggregationPeriod: {
+    start: string | null;
+    end: string | null;
+    days: number | null;
+  };
+  sampleSize: number;
+  dataSources: string[];
+  coverage: number | null;
+  confidence: MetricConfidence;
+  missingData: string[];
+  methodology: string;
+}
+
+export interface DoraMetricsReport {
+  scope: 'production_only' | 'all_targets';
+  deploymentFrequency: DoraMetricEnvelope;
+  leadTimeForChanges: DoraMetricEnvelope;
+  changeFailureRate: DoraMetricEnvelope;
+  meanTimeToRestore: DoraMetricEnvelope;
+}
+
 export interface ReleaseMetricsResult {
   projectId: string | null;
   periodStart: string | null;
@@ -15,6 +44,7 @@ export interface ReleaseMetricsResult {
   averageTimeBetweenReleasesMs: number | null;
   caveats: string[];
   methodology: Record<string, string>;
+  dora?: DoraMetricsReport | undefined;
 }
 
 export interface FailureBreakdownEntry {

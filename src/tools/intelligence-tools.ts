@@ -90,16 +90,35 @@ export function registerIntelligenceTools(
     {
       title: 'Diagnose Vercel Deployment',
       description:
-        'Diagnose a Vercel deployment using status, redacted build/runtime logs, local commit lookup, and the latest READY baseline deployment. Separates observed evidence from inferred causes and suggested actions.',
+        'Diagnose a Vercel deployment with optional cross-layer correlation across persisted release records, GitHub Actions, Supabase migrations, health checks, and deterministic error fingerprints. Classifies every observation as FACT, DERIVED_CONCLUSION, HYPOTHESIS, or RECOMMENDATION without performing autonomous remediation.',
       inputSchema: z.object({
         project_id: z.string().min(1).describe('Registered Shipwright project identifier.'),
-        deployment: z.string().min(1).describe('Vercel deployment ID (dpl_...) or URL.')
+        deployment: z.string().min(1).describe('Vercel deployment ID (dpl_...) or URL.'),
+        release_id: z.string().min(1).optional().describe('Optional persisted Shipwright release ID for exact correlation.'),
+        include_ci: z
+          .boolean()
+          .optional()
+          .describe('Whether to query GitHub Actions runs for matching commit SHA/branch (default true when configured).'),
+        include_supabase: z
+          .boolean()
+          .optional()
+          .describe('Whether to run read-only Supabase migration planning for correlation (default false).'),
+        supabase_target: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional Supabase target name when include_supabase is true.')
       }),
       annotations: { readOnlyHint: true, openWorldHint: true }
     },
-    async ({ project_id, deployment }) =>
+    async ({ project_id, deployment, release_id, include_ci, include_supabase, supabase_target }) =>
       runToolHandler('deployment_diagnose', logger, () =>
-        deps.intelligenceService.diagnoseDeployment(project_id, deployment)
+        deps.intelligenceService.diagnoseDeployment(project_id, deployment, {
+          releaseId: release_id,
+          includeCi: include_ci,
+          includeSupabase: include_supabase,
+          supabaseTarget: supabase_target
+        })
       )
   );
 

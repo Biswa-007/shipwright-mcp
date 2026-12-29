@@ -188,7 +188,7 @@ describe('v0.5 M2 — SQLite schema v2 migration, append-only audit & rollback',
 
     const store = new ReleaseStore(dbPath);
     try {
-      expect(store.getSchemaVersion()).toBe(2);
+      expect(store.getSchemaVersion()).toBe(3);
       expect(store.checkIntegrity()).toEqual({ ok: true, messages: ['ok'] });
       expect(store.getRelease('rel_v1_kept')?.status).toBe('succeeded');
       expect(store.listReleasePlans({ projectId: 'alpha' })).toEqual([]);

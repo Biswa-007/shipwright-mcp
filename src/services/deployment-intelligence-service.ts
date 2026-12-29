@@ -1,16 +1,29 @@
 import type { ProjectRegistry } from '../config/project-registry.js';
 import type { VercelConfig } from '../config/schema.js';
-import { ErrorCodes, ShipwrightError } from '../core/errors.js';
+import { ErrorCodes, ShipwrightError, isShipwrightError } from '../core/errors.js';
+import { computeErrorFingerprint } from '../core/error-fingerprint.js';
 import { resolveExistingDirectory } from '../core/path-validator.js';
 import { redactSecrets } from '../core/secret-redactor.js';
 import type { GitClient } from '../integrations/git/git-client.js';
 import type {
+  ClassifiedObservation,
+  CorrelatedSignal,
+  CorrelationConfidence,
   DeploymentComparisonResult,
   DeploymentDiagnosisResult,
-  DeploymentFailureCategory
+  DeploymentFailureCategory,
+  DiagnosisOptions,
+  DiagnosisReleaseContext,
+  HistoricalFingerprintMatch,
+  ProviderAvailabilityState,
+  ProviderLayerSnapshot
 } from '../integrations/vercel/deployment-intelligence-types.js';
 import type { VercelClient } from '../integrations/vercel/vercel-client.js';
 import type { VercelDeploymentSummary } from '../integrations/vercel/vercel-types.js';
+import type { PersistedReleaseDetail, PersistedReleaseRecord } from '../storage/release-store-types.js';
+import type { ReleaseStore } from '../storage/release-store.js';
+import type { GitHubActionsService } from './github-actions-service.js';
+import type { MigrationService } from './migration-service.js';
 
 const MAX_ERROR_LINES = 25;
 const MAX_LINE_LENGTH = 240;
@@ -415,17 +428,85 @@ export interface DeploymentIntelligenceServiceDeps {
   registry: ProjectRegistry;
   vercel: VercelClient;
   git: GitClient;
+  store?: ReleaseStore | undefined;
+  githubActions?: GitHubActionsService | undefined;
+  migrationService?: MigrationService | undefined;
+}
+
+function classifyProviderError(error: unknown): ProviderAvailabilityState {
+  if (isShipwrightError(error)) {
+    if (error.code === ErrorCodes.GITHUB_AUTH_REQUIRED || error.code === ErrorCodes.VERCEL_AUTH_REQUIRED) {
+      return 'UNAUTHENTICATED';
+    }
+    if (
+      error.code === ErrorCodes.SUPABASE_DISABLED ||
+      error.code === ErrorCodes.VERCEL_DISABLED
+    ) {
+      return 'NOT_CONFIGURED';
+    }
+    if (error.code === ErrorCodes.COMMAND_NOT_FOUND || error.code === ErrorCodes.GITHUB_CLI_UNAVAILABLE) {
+      return 'UNAVAILABLE';
+    }
+  }
+  const msg = error instanceof Error ? error.message : String(error);
+  if (/\b(not logged in|unauthorized|401|auth|token)\b/i.test(msg)) {
+    return 'UNAUTHENTICATED';
+  }
+  if (/\b(unsupported|not implemented|unknown flag)\b/i.test(msg)) {
+    return 'UNSUPPORTED';
+  }
+  return 'UNAVAILABLE';
+}
+
+function shaMatches(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) {
+    return false;
+  }
+  const a = left.trim().toLowerCase();
+  const b = right.trim().toLowerCase();
+  if (a.length < 7 || b.length < 7) {
+    return false;
+  }
+  if (a === b) {
+    return true;
+  }
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  return shorter.length >= 12 && longer.startsWith(shorter);
+}
+
+const CONFIDENCE_RANK: Record<CorrelationConfidence, number> = {
+  INSUFFICIENT_EVIDENCE: 0,
+  PROBABLE: 1,
+  STRONG: 2,
+  EXACT: 3
+};
+
+function highestConfidence(values: readonly CorrelationConfidence[]): CorrelationConfidence {
+  let best: CorrelationConfidence = 'INSUFFICIENT_EVIDENCE';
+  for (const v of values) {
+    if (CONFIDENCE_RANK[v] > CONFIDENCE_RANK[best]) {
+      best = v;
+    }
+  }
+  return best;
 }
 
 export class DeploymentIntelligenceService {
   private readonly registry: ProjectRegistry;
   private readonly vercel: VercelClient;
   private readonly git: GitClient;
+  private readonly store: ReleaseStore | undefined;
+  private readonly githubActions: GitHubActionsService | undefined;
+  private readonly migrationService: MigrationService | undefined;
 
   constructor(deps: DeploymentIntelligenceServiceDeps) {
     this.registry = deps.registry;
     this.vercel = deps.vercel;
     this.git = deps.git;
+    this.store = deps.store;
+    this.githubActions = deps.githubActions;
+    this.migrationService = deps.migrationService;
   }
 
   private async requireVercel(projectId: string): Promise<{ root: string; config: VercelConfig }> {
@@ -592,13 +673,23 @@ export class DeploymentIntelligenceService {
 
   public async diagnoseDeployment(
     projectId: string,
-    deploymentRef: string
+    deploymentRef: string,
+    options?: DiagnosisOptions
   ): Promise<DeploymentDiagnosisResult> {
+    const project = this.registry.get(projectId);
     const { root, config } = await this.requireVercel(projectId);
     const deployment = await this.vercel.getDeploymentStatus(root, deploymentRef, config.scope);
 
     const observedEvidence: string[] = [
       `Deployment ${deployment.id} state is "${deployment.state}" (rawState: ${deployment.rawState ?? 'none'}, target: ${deployment.target}).`
+    ];
+    const classifiedObservations: ClassifiedObservation[] = [
+      {
+        classification: 'FACT',
+        provider: 'vercel',
+        statement: `Deployment ${deployment.id} reported state "${deployment.state}" on target "${deployment.target}".`,
+        evidenceRef: deployment.id
+      }
     ];
     let logsTruncated = false;
 
@@ -645,6 +736,12 @@ export class DeploymentIntelligenceService {
     const classification = classifyLogs(deployment.state, buildLogContent, runtimeLogContent);
     for (const line of classification.matchedLines) {
       observedEvidence.push(line);
+      classifiedObservations.push({
+        classification: 'FACT',
+        provider: 'vercel',
+        statement: line,
+        evidenceRef: deployment.id
+      });
     }
     if (classification.matchedLines.length === 0) {
       const fallbackLines = extractErrorLines(
@@ -653,7 +750,28 @@ export class DeploymentIntelligenceService {
       );
       for (const line of fallbackLines) {
         observedEvidence.push(line);
+        classifiedObservations.push({
+          classification: 'FACT',
+          provider: 'vercel',
+          statement: line,
+          evidenceRef: deployment.id
+        });
       }
+    }
+
+    for (const cause of classification.inferredCauses) {
+      classifiedObservations.push({
+        classification: 'HYPOTHESIS',
+        provider: 'vercel',
+        statement: cause
+      });
+    }
+    for (const action of classification.suggestedActions) {
+      classifiedObservations.push({
+        classification: 'RECOMMENDATION',
+        provider: 'vercel',
+        statement: action
+      });
     }
 
     let associatedCommit: DeploymentDiagnosisResult['associatedCommit'] = null;
@@ -670,6 +788,12 @@ export class DeploymentIntelligenceService {
           observedEvidence.push(
             `Associated local commit found: ${entry.shortHash} ("${redactSecrets(entry.subject)}").`
           );
+          classifiedObservations.push({
+            classification: 'FACT',
+            provider: 'git',
+            statement: `Local Git commit ${entry.shortHash}: "${redactSecrets(entry.subject)}".`,
+            evidenceRef: entry.hash
+          });
         } else {
           associatedCommit = {
             sha: deployment.commitSha,
@@ -714,6 +838,429 @@ export class DeploymentIntelligenceService {
       observedEvidence.push('Could not list deployments to identify a READY baseline deployment.');
     }
 
+    // --- M4 Cross-layer correlation (read-only, strictly identifier-based) ---
+    const correlatedSignals: CorrelatedSignal[] = [];
+    const supportingEvidence: string[] = [...observedEvidence];
+
+    let releaseContext: DiagnosisReleaseContext | null = null;
+    let releaseDetail: PersistedReleaseDetail | null = null;
+
+    if (this.store) {
+      let matchedRelease: PersistedReleaseRecord | null = null;
+      const matchedBy: string[] = [];
+
+      if (options?.releaseId) {
+        const direct = this.store.getRelease(options.releaseId);
+        if (direct && direct.projectId === projectId) {
+          releaseDetail = direct;
+          matchedRelease = direct;
+          matchedBy.push('release_id');
+        }
+      }
+
+      if (!matchedRelease) {
+        const candidates = this.store.findReleasesForCorrelation({
+          projectId,
+          deploymentId: deployment.id,
+          commitSha: deployment.commitSha,
+          branch: deployment.branch,
+          limit: 10
+        });
+        const byDeployment = candidates.find((c) => c.deploymentId === deployment.id);
+        const byCommit = deployment.commitSha
+          ? candidates.find((c) => shaMatches(c.commitSha, deployment.commitSha))
+          : undefined;
+        const byBranch = deployment.branch
+          ? candidates.find(
+              (c) =>
+                c.sourceBranch === deployment.branch &&
+                (deployment.target === 'unknown' || c.target === deployment.target)
+            )
+          : undefined;
+
+        matchedRelease = byDeployment ?? byCommit ?? byBranch ?? null;
+        if (matchedRelease) {
+          if (matchedRelease.deploymentId === deployment.id) matchedBy.push('deployment_id');
+          if (shaMatches(matchedRelease.commitSha, deployment.commitSha)) matchedBy.push('commit_sha');
+          if (deployment.branch && matchedRelease.sourceBranch === deployment.branch) matchedBy.push('branch');
+          releaseDetail = this.store.getRelease(matchedRelease.releaseId);
+        }
+      }
+
+      if (matchedRelease) {
+        if (matchedRelease.correlationId) matchedBy.push('correlation_id');
+        releaseContext = {
+          releaseId: matchedRelease.releaseId,
+          correlationId: matchedRelease.correlationId,
+          target: matchedRelease.target,
+          branch: matchedRelease.sourceBranch,
+          commitSha: matchedRelease.commitSha,
+          status: matchedRelease.status,
+          supabaseTarget: matchedRelease.supabaseTarget,
+          matchedBy
+        };
+        classifiedObservations.push({
+          classification: 'FACT',
+          provider: 'shipwright',
+          statement: `Matched persisted release "${matchedRelease.releaseId}" (status: ${matchedRelease.status}) by [${matchedBy.join(', ')}].`,
+          evidenceRef: matchedRelease.releaseId
+        });
+        supportingEvidence.push(
+          `Release "${matchedRelease.releaseId}" matched via [${matchedBy.join(', ')}].`
+        );
+      }
+    }
+
+    const effectiveCommitSha = deployment.commitSha ?? releaseContext?.commitSha ?? null;
+    const effectiveBranch = deployment.branch ?? releaseContext?.branch ?? null;
+    const vercelFailed = deployment.state === 'failed';
+
+    const vercelSnapshot: ProviderLayerSnapshot = {
+      state: 'AVAILABLE',
+      summary: `Vercel deployment ${deployment.id} state is "${deployment.state}" (category: ${classification.category}).`,
+      identifiers: {
+        deploymentId: deployment.id,
+        commitSha: deployment.commitSha ?? null,
+        branch: deployment.branch ?? null,
+        target: deployment.target
+      },
+      failed: vercelFailed,
+      evidence: [...classification.matchedLines],
+      warnings: logsTruncated ? ['Vercel logs were truncated at output byte cap.'] : []
+    };
+
+    if (vercelFailed) {
+      correlatedSignals.push({
+        layer: 'vercel',
+        relationship: 'PRIMARY_FAILURE',
+        confidence: releaseContext?.matchedBy.includes('deployment_id') || releaseContext?.matchedBy.includes('release_id')
+          ? 'EXACT'
+          : effectiveCommitSha
+            ? 'STRONG'
+            : 'INSUFFICIENT_EVIDENCE',
+        matchedBy: releaseContext?.matchedBy ?? ['deployment_id'],
+        summary: `Vercel deployment failed in stage "${classification.failingStage}" (${classification.category}).`,
+        evidenceClass: 'FACT'
+      });
+    }
+
+    // --- GitHub Actions layer ---
+    const shouldQueryCi = options?.includeCi !== false;
+    let githubSnapshot: ProviderLayerSnapshot = {
+      state: 'NOT_QUERIED',
+      summary: 'GitHub Actions was not queried.',
+      identifiers: { workflowRunId: null, commitSha: effectiveCommitSha, branch: effectiveBranch },
+      failed: null,
+      evidence: [],
+      warnings: []
+    };
+
+    if (shouldQueryCi) {
+      if (!this.githubActions) {
+        githubSnapshot = {
+          state: 'NOT_QUERIED',
+          summary: 'GitHub Actions service is not wired into this diagnosis instance.',
+          identifiers: { workflowRunId: null, commitSha: effectiveCommitSha, branch: effectiveBranch },
+          failed: null,
+          evidence: [],
+          warnings: []
+        };
+      } else if (!project.github?.enabled) {
+        githubSnapshot = {
+          state: 'NOT_CONFIGURED',
+          summary: 'GitHub integration is not enabled for this project.',
+          identifiers: { workflowRunId: null, commitSha: effectiveCommitSha, branch: effectiveBranch },
+          failed: null,
+          evidence: [],
+          warnings: []
+        };
+      } else {
+        try {
+          const runsResult = await this.githubActions.listWorkflowRuns(projectId, {
+            branch: effectiveBranch ?? undefined,
+            perPage: 15
+          });
+          const shaMatch = effectiveCommitSha
+            ? runsResult.runs.find((r) => shaMatches(r.headSha, effectiveCommitSha))
+            : undefined;
+          const branchMatch =
+            !shaMatch && effectiveBranch
+              ? runsResult.runs.find((r) => r.headBranch === effectiveBranch)
+              : undefined;
+          const matchedRun = shaMatch ?? branchMatch;
+
+          if (!matchedRun) {
+            githubSnapshot = {
+              state: 'AVAILABLE',
+              summary: 'GitHub Actions queried, but no workflow run matched this commit SHA or branch.',
+              identifiers: { workflowRunId: null, commitSha: effectiveCommitSha, branch: effectiveBranch },
+              failed: null,
+              evidence: [],
+              warnings: ['Missing matching CI run must not be interpreted as CI success.']
+            };
+          } else {
+            const ciMatchedBy = shaMatch ? ['commit_sha'] : ['branch'];
+            const ciConfidence: CorrelationConfidence = shaMatch ? 'STRONG' : 'PROBABLE';
+            const ciFailed =
+              matchedRun.conclusion === 'failure' ||
+              matchedRun.conclusion === 'timed_out' ||
+              matchedRun.conclusion === 'startup_failure';
+            const ciEvidence = `Workflow run #${matchedRun.id} (${matchedRun.name || 'workflow'}) concluded "${matchedRun.conclusion ?? matchedRun.status}" on ${matchedRun.headSha ?? 'unknown-sha'}.`;
+            githubSnapshot = {
+              state: 'AVAILABLE',
+              summary: ciEvidence,
+              identifiers: {
+                workflowRunId: String(matchedRun.id),
+                commitSha: matchedRun.headSha ?? null,
+                branch: matchedRun.headBranch ?? null
+              },
+              failed: ciFailed ? true : matchedRun.conclusion === 'success' ? false : null,
+              evidence: [ciEvidence],
+              warnings: shaMatch ? [] : ['Matched by branch only (no exact commit SHA match).']
+            };
+            classifiedObservations.push({
+              classification: 'FACT',
+              provider: 'github_actions',
+              statement: ciEvidence,
+              evidenceRef: String(matchedRun.id)
+            });
+            supportingEvidence.push(ciEvidence);
+
+            if (ciFailed) {
+              correlatedSignals.push({
+                layer: 'github_actions',
+                relationship: vercelFailed ? 'UNKNOWN' : 'PRIMARY_FAILURE',
+                confidence: ciConfidence,
+                matchedBy: ciMatchedBy,
+                summary: ciEvidence,
+                evidenceClass: 'FACT'
+              });
+              if (vercelFailed) {
+                classifiedObservations.push({
+                  classification: 'DERIVED_CONCLUSION',
+                  provider: 'correlation',
+                  statement: `Both GitHub Actions run #${matchedRun.id} and Vercel deployment ${deployment.id} failed for ${shaMatch ? 'the same commit SHA' : 'the same branch'}. Shared identifier correlation does not by itself prove which caused the other.`
+                });
+              }
+            }
+          }
+        } catch (error) {
+          const state = classifyProviderError(error);
+          const msg = redactSecrets(error instanceof Error ? error.message : String(error));
+          githubSnapshot = {
+            state,
+            summary: `GitHub Actions unavailable (${state}): ${msg}`,
+            identifiers: { workflowRunId: null, commitSha: effectiveCommitSha, branch: effectiveBranch },
+            failed: null,
+            evidence: [],
+            warnings: ['Provider failure must not be interpreted as CI success.']
+          };
+        }
+      }
+    }
+
+    // --- Supabase layer (opt-in or linked via release context to avoid unnecessary remote calls) ---
+    const resolvedSupabaseTarget = options?.supabaseTarget ?? releaseContext?.supabaseTarget ?? null;
+    const shouldQuerySupabase = Boolean(options?.includeSupabase && resolvedSupabaseTarget);
+    let supabaseSnapshot: ProviderLayerSnapshot = {
+      state: !project.supabase?.enabled
+        ? 'NOT_CONFIGURED'
+        : shouldQuerySupabase
+          ? 'NOT_QUERIED'
+          : 'NOT_QUERIED',
+      summary: !project.supabase?.enabled
+        ? 'Supabase integration is not enabled for this project.'
+        : 'Supabase migration planning was not queried (set include_supabase=true with a target to inspect).',
+      identifiers: {
+        projectRef: resolvedSupabaseTarget ? (project.supabase?.targets[resolvedSupabaseTarget]?.projectRef ?? null) : null,
+        target: resolvedSupabaseTarget
+      },
+      failed: null,
+      evidence: [],
+      warnings: []
+    };
+
+    if (shouldQuerySupabase && resolvedSupabaseTarget) {
+      if (!project.supabase?.enabled) {
+        supabaseSnapshot.state = 'NOT_CONFIGURED';
+        supabaseSnapshot.summary = 'Supabase integration is not enabled for this project.';
+      } else if (!this.migrationService) {
+        supabaseSnapshot.state = 'NOT_QUERIED';
+        supabaseSnapshot.summary = 'MigrationService is not wired into this diagnosis instance.';
+      } else {
+        try {
+          const plan = await this.migrationService.planMigrations(projectId, resolvedSupabaseTarget);
+          const sbFailed = !plan.dryRunSucceeded || plan.hasDestructiveStatements;
+          const sbEvidence = `Supabase target "${plan.target}" (${plan.projectRef}): ${plan.pendingMigrations.length} pending, ${plan.appliedMigrations.length} applied, dryRunSucceeded=${plan.dryRunSucceeded}, hasDestructive=${plan.hasDestructiveStatements}.`;
+          supabaseSnapshot = {
+            state: 'AVAILABLE',
+            summary: sbEvidence,
+            identifiers: {
+              projectRef: plan.projectRef,
+              target: plan.target,
+              pendingMigration: plan.pendingMigrations[0] ?? null
+            },
+            failed: !plan.dryRunSucceeded ? true : plan.hasDestructiveStatements ? null : false,
+            evidence: [sbEvidence],
+            warnings: [...plan.warnings]
+          };
+          classifiedObservations.push({
+            classification: 'FACT',
+            provider: 'supabase',
+            statement: sbEvidence,
+            evidenceRef: plan.projectRef
+          });
+          supportingEvidence.push(sbEvidence);
+          if (sbFailed) {
+            correlatedSignals.push({
+              layer: 'supabase',
+              relationship: vercelFailed ? 'UNKNOWN' : 'INDEPENDENT_FAILURE',
+              confidence: releaseContext?.supabaseTarget === resolvedSupabaseTarget ? 'EXACT' : 'PROBABLE',
+              matchedBy: releaseContext?.supabaseTarget === resolvedSupabaseTarget ? ['release_id', 'supabase_target'] : ['target'],
+              summary: sbEvidence,
+              evidenceClass: 'FACT'
+            });
+          }
+        } catch (error) {
+          const state = classifyProviderError(error);
+          const msg = redactSecrets(error instanceof Error ? error.message : String(error));
+          supabaseSnapshot = {
+            state,
+            summary: `Supabase inspection unavailable (${state}): ${msg}`,
+            identifiers: { projectRef: null, target: resolvedSupabaseTarget },
+            failed: null,
+            evidence: [],
+            warnings: ['Provider failure must not be interpreted as migration success.']
+          };
+        }
+      }
+    }
+
+    // --- Health checks layer (from persisted SQLite history, strictly read-only) ---
+    let healthChecks = releaseDetail?.healthChecks ?? [];
+    if (this.store && healthChecks.length === 0) {
+      healthChecks = this.store.listHealthChecksByDeployment(projectId, deployment.id, 10);
+    }
+    const healthSnapshot: ProviderLayerSnapshot =
+      !this.store
+        ? {
+            state: 'NOT_QUERIED',
+            summary: 'ReleaseStore is not wired; persisted health checks were not queried.',
+            identifiers: { deploymentId: deployment.id },
+            failed: null,
+            evidence: [],
+            warnings: []
+          }
+        : healthChecks.length === 0
+          ? {
+              state: 'AVAILABLE',
+              summary: 'No persisted health checks found for this deployment/release.',
+              identifiers: { deploymentId: deployment.id },
+              failed: null,
+              evidence: [],
+              warnings: ['Absence of health checks must not be interpreted as healthy runtime status.']
+            }
+          : (() => {
+              const unhealthy = healthChecks.filter((h) => !h.healthy);
+              const latest = healthChecks[healthChecks.length - 1]!;
+              const summary = `${healthChecks.length} health check(s) recorded (${unhealthy.length} unhealthy); latest status=${latest.statusCode ?? 'none'}, healthy=${latest.healthy}.`;
+              const evidence = unhealthy.slice(0, 3).map(
+                (h) => `Unhealthy check on ${redactSecrets(h.url)} (status=${h.statusCode ?? 'none'}): ${redactSecrets(h.errorSummary ?? 'no error summary')}`
+              );
+              if (unhealthy.length > 0) {
+                correlatedSignals.push({
+                  layer: 'health_checks',
+                  relationship: vercelFailed ? 'SECONDARY_SYMPTOM' : 'PRIMARY_FAILURE',
+                  confidence: latest.releaseId === releaseContext?.releaseId || latest.deploymentId === deployment.id ? 'EXACT' : 'PROBABLE',
+                  matchedBy:
+                    latest.deploymentId === deployment.id
+                      ? ['deployment_id']
+                      : latest.releaseId
+                        ? ['release_id']
+                        : ['branch'],
+                  summary,
+                  evidenceClass: 'FACT'
+                });
+                classifiedObservations.push({
+                  classification: 'FACT',
+                  provider: 'health_checks',
+                  statement: summary,
+                  evidenceRef: latest.deploymentId ?? latest.releaseId ?? undefined
+                });
+                supportingEvidence.push(summary);
+              }
+              return {
+                state: 'AVAILABLE' as const,
+                summary,
+                identifiers: {
+                  deploymentId: latest.deploymentId,
+                  releaseId: latest.releaseId
+                },
+                failed: unhealthy.length > 0,
+                evidence,
+                warnings: []
+              };
+            })();
+
+    // --- Deterministic error fingerprinting & historical matching ---
+    const errorFingerprints: NonNullable<DeploymentDiagnosisResult['errorFingerprints']> = [];
+    const historicalMatches: HistoricalFingerprintMatch[] = [];
+
+    if (vercelFailed || classification.category !== 'unknown' || classification.matchedLines.length > 0) {
+      const messageBasis =
+        classification.matchedLines[0] ??
+        observedEvidence.find((l) => l !== observedEvidence[0]) ??
+        `deployment ${deployment.state} (${classification.category})`;
+      const fp = computeErrorFingerprint({
+        provider: 'vercel',
+        category: classification.category,
+        stage: classification.failingStage,
+        errorCode: releaseDetail?.errorCode ?? null,
+        message: messageBasis,
+        stack: classification.matchedLines.join('\n')
+      });
+      errorFingerprints.push(fp);
+
+      if (this.store) {
+        const existing = this.store.getErrorFingerprint(fp.fingerprint);
+        if (existing) {
+          historicalMatches.push({
+            ...existing,
+            historicalSimilarityNote:
+              'Historical fingerprint match indicates a recurring normalized error signature, NOT proven causation.'
+          });
+          classifiedObservations.push({
+            classification: 'DERIVED_CONCLUSION',
+            provider: 'fingerprints',
+            statement: `Normalized fingerprint ${fp.fingerprint.slice(0, 12)}... matches ${existing.occurrenceCount} prior occurrence(s) (first: ${existing.firstSeenAt}, latest: ${existing.lastSeenAt}). Historical similarity is not proof of causation.`,
+            evidenceRef: fp.fingerprint
+          });
+        }
+      }
+    }
+
+    const correlationConfidence = highestConfidence([
+      ...correlatedSignals.map((s) => s.confidence),
+      ...(releaseContext?.matchedBy.includes('release_id') || releaseContext?.matchedBy.includes('deployment_id')
+        ? (['EXACT'] as const)
+        : releaseContext?.matchedBy.includes('commit_sha')
+          ? (['STRONG'] as const)
+          : releaseContext?.matchedBy.includes('branch')
+            ? (['PROBABLE'] as const)
+            : ([] as const))
+    ]);
+
+    const primarySignal =
+      correlatedSignals.find((s) => s.relationship === 'PRIMARY_FAILURE') ?? null;
+    const secondarySymptoms = correlatedSignals.filter((s) => s.relationship === 'SECONDARY_SYMPTOM');
+
+    const relatedReleaseEvents = (releaseDetail?.events ?? []).slice(-25).map((e) => ({
+      eventType: e.eventType,
+      severity: e.severity,
+      message: redactSecrets(e.message),
+      createdAt: e.createdAt
+    }));
+
     return {
       projectId,
       deploymentId: deployment.id,
@@ -727,7 +1274,32 @@ export class DeploymentIntelligenceService {
       associatedCommit,
       baselineDeploymentId,
       suggestedActions: classification.suggestedActions,
-      logsTruncated
+      logsTruncated,
+      releaseContext,
+      providerStates: {
+        githubActions: githubSnapshot,
+        vercel: vercelSnapshot,
+        supabase: supabaseSnapshot,
+        healthChecks: healthSnapshot
+      },
+      relatedReleaseEvents,
+      errorFingerprints,
+      historicalMatches,
+      correlationConfidence,
+      primarySuspectedFailure: primarySignal
+        ? {
+            layer: primarySignal.layer,
+            category: primarySignal.layer === 'vercel' ? classification.category : primarySignal.layer,
+            confidence: primarySignal.confidence,
+            relationship: primarySignal.relationship,
+            summary: primarySignal.summary,
+            supportingEvidence: [...supportingEvidence]
+          }
+        : null,
+      secondarySymptoms,
+      correlatedSignals,
+      classifiedObservations,
+      supportingEvidence
     };
   }
 }

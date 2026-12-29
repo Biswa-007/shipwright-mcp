@@ -1171,7 +1171,7 @@ export class DoctorService {
             label: 'SQLite Integrity Check',
             status: 'ok',
             message: 'SQLite database integrity check passed.',
-            details: { ok: true }
+            details: { ok: true, schemaVersion: this.store.getSchemaVersion() }
           });
         } else {
           checks.push({
@@ -1184,6 +1184,20 @@ export class DoctorService {
             details: { ok: false, messages: integrity.messages }
           });
         }
+        const retentionPreview = this.store.pruneTelemetry({ dryRun: true, retentionDays: 90, batchSize: 500 });
+        const candidateTotal =
+          retentionPreview.candidateCounts.release_events + retentionPreview.candidateCounts.health_checks;
+        checks.push({
+          id: 'storage.retention_preview',
+          category: 'storage',
+          label: 'Telemetry Retention Preview',
+          status: 'ok',
+          message:
+            candidateTotal > 0
+              ? `${candidateTotal} operational telemetry row(s) older than ${retentionPreview.retentionDays}d are eligible for pruning (dry-run only; audit tables preserved).`
+              : `No operational telemetry rows older than ${retentionPreview.retentionDays}d are eligible for pruning.`,
+          details: { ...retentionPreview }
+        });
       } catch (error) {
         const permDenied = isPermissionError(error);
         checks.push({

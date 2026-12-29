@@ -14,17 +14,26 @@ export function registerAnalyticsTools(
     {
       title: 'Release Metrics',
       description:
-        'Calculate deployment frequency, success/failure rates, average/median duration, and time between releases from persisted Shipwright release records. Returns null (never fabricated zeroes) when data is unavailable.',
+        'Calculate legacy release metrics plus four honest DORA metrics (Deployment Frequency, Lead Time for Changes, Change Failure Rate, MTTR) with sample size, coverage, confidence, missing data, and methodology. Excludes preview and staging from DORA metrics by default.',
       inputSchema: z.object({
         project_id: z.string().optional().describe('Optional project filter.'),
         since: z.string().optional().describe('Optional ISO-8601 start timestamp.'),
-        until: z.string().optional().describe('Optional ISO-8601 end timestamp.')
+        until: z.string().optional().describe('Optional ISO-8601 end timestamp.'),
+        include_non_production: z
+          .boolean()
+          .optional()
+          .describe('Include preview and staging deployments in DORA calculations (default false — production only).')
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async ({ project_id, since, until }) =>
+    async ({ project_id, since, until, include_non_production }) =>
       runToolHandler('release_metrics', logger, async () =>
-        analyticsService.getMetrics({ projectId: project_id, since, until })
+        analyticsService.getMetrics({
+          projectId: project_id,
+          since,
+          until,
+          includeNonProduction: include_non_production
+        })
       )
   );
 

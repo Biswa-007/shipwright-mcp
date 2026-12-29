@@ -1,6 +1,9 @@
 import type { PersistedReleaseRecord, ReleaseHistoryFilter } from '../storage/release-store-types.js';
 import type {
+  DoraMetricEnvelope,
+  DoraMetricsReport,
   FailureBreakdownEntry,
+  MetricConfidence,
   ReleaseFailureAnalysisResult,
   ReleaseMetricsResult,
   ReleaseTrendBucket,
@@ -45,6 +48,312 @@ function isoWeekKey(date: Date): string {
   return `${copy.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
 }
 
+function computeConfidence(sampleSize: number, coverage: number | null): MetricConfidence {
+  if (sampleSize === 0 || coverage === null || coverage === 0) {
+    return 'NONE';
+  }
+  if (sampleSize >= 10 && coverage >= 0.8) {
+    return 'HIGH';
+  }
+  if (sampleSize >= 5 && coverage >= 0.5) {
+    return 'MEDIUM';
+  }
+  return 'LOW';
+}
+
+function deduplicateProductionDeployments(records: readonly PersistedReleaseRecord[]): PersistedReleaseRecord[] {
+  const seen = new Set<string>();
+  const deduped: PersistedReleaseRecord[] = [];
+  for (const r of records) {
+    const key = r.deploymentId ? `dpl:${r.deploymentId}` : `rel:${r.releaseId}`;
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    deduped.push(r);
+  }
+  return deduped;
+}
+
+function isQualifyingProductionFailure(r: PersistedReleaseRecord): boolean {
+  if (r.incidentConfirmed === true) {
+    return true;
+  }
+  if (r.status === 'rolled_back') {
+    return true;
+  }
+  if (r.failureCategory === 'emergency_corrective' || r.profileName === 'hotfix') {
+    return true;
+  }
+  return false;
+}
+
+function buildDoraMetrics(
+  allRecords: readonly PersistedReleaseRecord[],
+  filter?: {
+    since?: string | undefined;
+    until?: string | undefined;
+    includeNonProduction?: boolean | undefined;
+  }
+): DoraMetricsReport {
+  const includeNonProduction = filter?.includeNonProduction === true;
+  const scoped = includeNonProduction
+    ? allRecords
+    : allRecords.filter((r) => r.target === 'production');
+  const deduped = deduplicateProductionDeployments(scoped);
+
+  const periodTimestamps = deduped
+    .map((r) => Date.parse(r.finishedAt ?? r.startedAt))
+    .filter((t) => Number.isFinite(t))
+    .sort((a, b) => a - b);
+
+  const periodStart =
+    filter?.since ??
+    (periodTimestamps[0] !== undefined ? new Date(periodTimestamps[0]).toISOString() : null);
+  const periodEnd =
+    filter?.until ??
+    (periodTimestamps.length > 0
+      ? new Date(periodTimestamps[periodTimestamps.length - 1]!).toISOString()
+      : null);
+
+  let periodDays: number | null = null;
+  if (periodStart && periodEnd) {
+    const spanMs = Date.parse(periodEnd) - Date.parse(periodStart);
+    if (Number.isFinite(spanMs) && spanMs > 0) {
+      periodDays = Number(Math.max(spanMs / 86_400_000, 1).toFixed(3));
+    }
+  }
+  const aggregationPeriod = { start: periodStart, end: periodEnd, days: periodDays };
+
+  // 1. Deployment Frequency (successful deduplicated production deployments per day)
+  const successfulDeployments = deduped.filter((r) => r.status === 'succeeded');
+  const deploymentFrequency: DoraMetricEnvelope = (() => {
+    const missingData: string[] = [];
+    if (deduped.length === 0) {
+      return {
+        value: null,
+        unit: 'deployments/day',
+        status: 'UNAVAILABLE',
+        aggregationPeriod,
+        sampleSize: 0,
+        dataSources: ['sqlite.releases'],
+        coverage: null,
+        confidence: 'NONE',
+        missingData: [
+          includeNonProduction
+            ? 'No release records found in the requested period.'
+            : 'No production release records found in the requested period (preview and staging excluded by default).'
+        ],
+        methodology:
+          'Deduplicates releases by deployment_id (or release_id if absent), excludes preview/staging by default, and divides successful deployments by period days (min 1 day when span > 0).'
+      };
+    }
+    if (periodDays === null) {
+      missingData.push('Period span is zero or unavailable; cannot derive deployments/day.');
+      return {
+        value: null,
+        unit: 'deployments/day',
+        status: 'INSUFFICIENT_DATA',
+        aggregationPeriod,
+        sampleSize: deduped.length,
+        dataSources: ['sqlite.releases'],
+        coverage: 0,
+        confidence: 'NONE',
+        missingData,
+        methodology:
+          'Deduplicates releases by deployment_id (or release_id if absent), excludes preview/staging by default, and divides successful deployments by period days (min 1 day when span > 0).'
+      };
+    }
+    const excludedCount = scoped.length - deduped.length;
+    if (excludedCount > 0) {
+      missingData.push(`Deduplicated ${excludedCount} repeated release record(s) sharing a deployment_id.`);
+    }
+    const freq = Number((successfulDeployments.length / periodDays).toFixed(3));
+    return {
+      value: freq,
+      unit: 'deployments/day',
+      status: successfulDeployments.length === 0 ? 'ZERO' : 'AVAILABLE',
+      aggregationPeriod,
+      sampleSize: deduped.length,
+      dataSources: ['sqlite.releases'],
+      coverage: 1,
+      confidence: computeConfidence(deduped.length, 1),
+      missingData,
+      methodology:
+        'Deduplicates releases by deployment_id (or release_id if absent), excludes preview/staging by default, and divides successful deployments by period days (min 1 day when span > 0).'
+    };
+  })();
+
+  // 2. Lead Time for Changes (finishedAt - commitTimestamp on successful production deploys)
+  const leadTimeSamplesMs: number[] = [];
+  for (const r of successfulDeployments) {
+    if (!r.commitTimestamp || !r.finishedAt) {
+      continue;
+    }
+    const commitMs = Date.parse(r.commitTimestamp);
+    const finishMs = Date.parse(r.finishedAt);
+    if (Number.isFinite(commitMs) && Number.isFinite(finishMs) && finishMs >= commitMs) {
+      leadTimeSamplesMs.push(finishMs - commitMs);
+    }
+  }
+  const leadTimeCoverage =
+    successfulDeployments.length > 0
+      ? Number((leadTimeSamplesMs.length / successfulDeployments.length).toFixed(4))
+      : null;
+  const leadTimeForChanges: DoraMetricEnvelope = {
+    value:
+      leadTimeSamplesMs.length > 0
+        ? Math.round(leadTimeSamplesMs.reduce((a, b) => a + b, 0) / leadTimeSamplesMs.length)
+        : null,
+    unit: 'ms',
+    status:
+      successfulDeployments.length === 0
+        ? 'UNAVAILABLE'
+        : leadTimeSamplesMs.length === 0
+          ? 'UNAVAILABLE'
+          : leadTimeSamplesMs.length < 2
+            ? 'INSUFFICIENT_DATA'
+            : 'AVAILABLE',
+    aggregationPeriod,
+    sampleSize: leadTimeSamplesMs.length,
+    dataSources: ['sqlite.releases.commit_timestamp', 'sqlite.releases.finished_at'],
+    coverage: leadTimeCoverage,
+    confidence: computeConfidence(leadTimeSamplesMs.length, leadTimeCoverage),
+    missingData:
+      leadTimeSamplesMs.length < successfulDeployments.length
+        ? [
+            `${successfulDeployments.length - leadTimeSamplesMs.length} of ${successfulDeployments.length} successful deployment(s) lacked commit_timestamp or finished_at.`
+          ]
+        : successfulDeployments.length === 0
+          ? ['No successful production deployments available.']
+          : [],
+    methodology:
+      'Starting event: recorded local Git commit_timestamp on the release record (not PR creation/merge time unless explicitly stored). Ending event: successful production deployment finished_at. Records missing either timestamp are excluded rather than estimated.'
+  };
+
+  // 3. Change Failure Rate (qualifying production failures / deduplicated completed production deploys)
+  const eligibleCfrDeployments = deduped.filter(
+    (r) =>
+      r.status === 'succeeded' ||
+      r.status === 'rolled_back' ||
+      r.status === 'failed' ||
+      r.status === 'partial_failure'
+  );
+  const qualifyingFailures = eligibleCfrDeployments.filter(isQualifyingProductionFailure);
+  const unconfirmedFailedCount = eligibleCfrDeployments.filter(
+    (r) => (r.status === 'failed' || r.status === 'partial_failure') && !isQualifyingProductionFailure(r)
+  ).length;
+  const incidentFlaggedCount = eligibleCfrDeployments.filter(
+    (r) => r.incidentConfirmed !== null && r.incidentConfirmed !== undefined
+  ).length;
+  const cfrCoverage =
+    eligibleCfrDeployments.length > 0
+      ? Number(
+          (
+            Math.max(incidentFlaggedCount, eligibleCfrDeployments.filter((r) => r.status === 'rolled_back').length) /
+            eligibleCfrDeployments.length
+          ).toFixed(4)
+        )
+      : null;
+  const cfrMissingData: string[] = [];
+  if (unconfirmedFailedCount > 0) {
+    cfrMissingData.push(
+      `${unconfirmedFailedCount} failed/partial_failure deployment(s) are NOT counted as production incidents because incidentConfirmed is unset/false.`
+    );
+  }
+  if (eligibleCfrDeployments.length > 0 && incidentFlaggedCount === 0 && qualifyingFailures.length === 0) {
+    cfrMissingData.push(
+      'No explicit incident_confirmed flags recorded; ordinary failed deployments are excluded so CFR is not artificially inflated.'
+    );
+  }
+  const changeFailureRate: DoraMetricEnvelope = {
+    value:
+      eligibleCfrDeployments.length === 0
+        ? null
+        : incidentFlaggedCount === 0 && qualifyingFailures.length === 0 && unconfirmedFailedCount > 0
+          ? null
+          : Number((qualifyingFailures.length / eligibleCfrDeployments.length).toFixed(4)),
+    unit: 'ratio',
+    status:
+      eligibleCfrDeployments.length === 0
+        ? 'UNAVAILABLE'
+        : incidentFlaggedCount === 0 && qualifyingFailures.length === 0 && unconfirmedFailedCount > 0
+          ? 'UNKNOWN'
+          : qualifyingFailures.length === 0
+            ? 'ZERO'
+            : 'AVAILABLE',
+    aggregationPeriod,
+    sampleSize: eligibleCfrDeployments.length,
+    dataSources: ['sqlite.releases.status', 'sqlite.releases.incident_confirmed', 'sqlite.releases.profile_name'],
+    coverage: cfrCoverage,
+    confidence:
+      eligibleCfrDeployments.length === 0
+        ? 'NONE'
+        : incidentFlaggedCount === 0 && qualifyingFailures.length === 0 && unconfirmedFailedCount > 0
+          ? 'LOW'
+          : computeConfidence(eligibleCfrDeployments.length, cfrCoverage === 0 ? 0.5 : cfrCoverage),
+    missingData: cfrMissingData,
+    methodology:
+      'Qualifying outcomes: incident_confirmed=true, status="rolled_back", failure_category="emergency_corrective", or profile_name="hotfix". Ordinary failed deployments without incident confirmation are NOT treated as confirmed production incidents.'
+  };
+
+  // 4. Mean Time to Restore (strictly explicit incident_started_at -> verified recovered_at)
+  const confirmedIncidents = deduped.filter(
+    (r) => r.incidentConfirmed === true || r.status === 'rolled_back'
+  );
+  const mttrSamplesMs: number[] = [];
+  for (const r of confirmedIncidents) {
+    if (!r.incidentStartedAt || !r.recoveredAt) {
+      continue;
+    }
+    const startMs = Date.parse(r.incidentStartedAt);
+    const recMs = Date.parse(r.recoveredAt);
+    if (Number.isFinite(startMs) && Number.isFinite(recMs) && recMs >= startMs) {
+      mttrSamplesMs.push(recMs - startMs);
+    }
+  }
+  const mttrCoverage =
+    confirmedIncidents.length > 0
+      ? Number((mttrSamplesMs.length / confirmedIncidents.length).toFixed(4))
+      : null;
+  const meanTimeToRestore: DoraMetricEnvelope = {
+    value:
+      mttrSamplesMs.length > 0
+        ? Math.round(mttrSamplesMs.reduce((a, b) => a + b, 0) / mttrSamplesMs.length)
+        : null,
+    unit: 'ms',
+    status:
+      confirmedIncidents.length === 0
+        ? 'UNAVAILABLE'
+        : mttrSamplesMs.length === 0
+          ? 'INSUFFICIENT_DATA'
+          : 'AVAILABLE',
+    aggregationPeriod,
+    sampleSize: mttrSamplesMs.length,
+    dataSources: ['sqlite.releases.incident_started_at', 'sqlite.releases.recovered_at'],
+    coverage: mttrCoverage,
+    confidence: computeConfidence(mttrSamplesMs.length, mttrCoverage),
+    missingData:
+      confirmedIncidents.length === 0
+        ? ['No confirmed production incidents or rollbacks found; MTTR cannot be computed.']
+        : mttrSamplesMs.length < confirmedIncidents.length
+          ? [
+              `${confirmedIncidents.length - mttrSamplesMs.length} of ${confirmedIncidents.length} confirmed incident(s) lacked explicit incident_started_at or verified recovered_at timestamps (next successful deploy is never assumed to prove restoration).`
+            ]
+          : [],
+    methodology:
+      'Measures recovered_at minus incident_started_at strictly for confirmed production incidents (incident_confirmed=true or status="rolled_back"). Never assumes the next successful deployment proves restoration.'
+  };
+
+  return {
+    scope: includeNonProduction ? 'all_targets' : 'production_only',
+    deploymentFrequency,
+    leadTimeForChanges,
+    changeFailureRate,
+    meanTimeToRestore
+  };
+}
+
 export class AnalyticsService {
   private readonly store: ReleaseAnalyticsSource;
 
@@ -56,6 +365,7 @@ export class AnalyticsService {
     projectId?: string | undefined;
     since?: string | undefined;
     until?: string | undefined;
+    includeNonProduction?: boolean | undefined;
   }): ReleaseMetricsResult {
     const records = this.store.listReleases({
       projectId: filter?.projectId,
@@ -63,6 +373,7 @@ export class AnalyticsService {
       until: filter?.until,
       limit: 200
     });
+    const dora = buildDoraMetrics(records, filter);
 
     // Only completed release outcomes count toward success/failure rates.
     const completed = records.filter(
@@ -89,8 +400,10 @@ export class AnalyticsService {
         caveats: ['No completed release records found in persistent storage for the requested filter.'],
         methodology: {
           sample: 'Includes releases with status succeeded, failed, or partial_failure.',
-          rates: 'Ratios in [0, 1]; null when sampleSize is 0.'
-        }
+          rates: 'Ratios in [0, 1]; null when sampleSize is 0.',
+          dora: 'See dora.* fields for production-only DORA metrics, coverage, confidence, and missing data.'
+        },
+        dora
       };
     }
 
@@ -156,8 +469,10 @@ export class AnalyticsService {
       methodology: {
         sample: 'Includes releases with status succeeded, failed, or partial_failure (up to 200 most recent).',
         failureRate: '(failed + partial_failure) / sampleSize.',
-        deploymentFrequencyPerDay: 'sampleSize / max(periodDays, 1); null when span cannot be computed.'
-      }
+        deploymentFrequencyPerDay: 'sampleSize / max(periodDays, 1); null when span cannot be computed.',
+        dora: 'Production-only by default; see dora.* envelopes for sample sizes, coverage, confidence, and missing data.'
+      },
+      dora
     };
   }
 

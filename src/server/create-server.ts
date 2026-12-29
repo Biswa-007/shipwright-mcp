@@ -180,11 +180,6 @@ export function createShipwrightServices(
     policyService,
     git
   });
-  const intelligenceService = new DeploymentIntelligenceService({
-    registry: options.registry,
-    vercel,
-    git
-  });
   const healthService = new HealthService({
     registry: options.registry,
     healthClient,
@@ -211,6 +206,14 @@ export function createShipwrightServices(
     supabase,
     locks,
     policyService
+  });
+  const intelligenceService = new DeploymentIntelligenceService({
+    registry: options.registry,
+    vercel,
+    git,
+    store,
+    githubActions: gitHubActionsService,
+    migrationService
   });
   const releaseService = new ReleaseService({
     registry: options.registry,

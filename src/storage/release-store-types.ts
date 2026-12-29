@@ -70,6 +70,11 @@ export interface PersistedReleaseRecord {
   verificationHealthy: boolean | null;
   verificationSummary: string | null;
   correlationId: string | null;
+  errorFingerprint?: string | null | undefined;
+  commitTimestamp?: string | null | undefined;
+  incidentConfirmed?: boolean | null | undefined;
+  incidentStartedAt?: string | null | undefined;
+  recoveredAt?: string | null | undefined;
 }
 
 export interface PersistedReleaseDetail extends PersistedReleaseRecord {
@@ -82,9 +87,49 @@ export interface ReleaseHistoryFilter {
   projectId?: string | undefined;
   target?: ExtendedReleaseTarget | undefined;
   status?: PersistedReleaseStatus | undefined;
+  correlationId?: string | undefined;
+  errorFingerprint?: string | undefined;
+  provider?: string | undefined;
+  failureCategory?: string | undefined;
   since?: string | undefined;
   until?: string | undefined;
   limit?: number | undefined;
+  offset?: number | undefined;
+}
+
+export interface ErrorFingerprintRecord {
+  fingerprint: string;
+  provider: string;
+  category: string;
+  stage: string;
+  errorCode: string | null;
+  normalizedMessage: string;
+  occurrenceCount: number;
+  firstSeenAt: string;
+  lastSeenAt: string;
+  relatedReleaseIds: string[];
+}
+
+export type TelemetryRetentionTable = 'release_events' | 'health_checks';
+
+export interface RetentionPruneOptions {
+  retentionDays?: number | undefined;
+  batchSize?: number | undefined;
+  eligibleTypes?: readonly TelemetryRetentionTable[] | undefined;
+  dryRun?: boolean | undefined;
+  nowIso?: string | undefined;
+}
+
+export interface RetentionPruneResult {
+  dryRun: boolean;
+  cutoffIso: string;
+  retentionDays: number;
+  batchSize: number;
+  eligibleTypes: TelemetryRetentionTable[];
+  preservedAuditTables: string[];
+  preservedEventTypes: string[];
+  candidateCounts: Record<TelemetryRetentionTable, number>;
+  deletedCounts: Record<TelemetryRetentionTable, number>;
 }
 
 export interface ReleaseComparisonResult {

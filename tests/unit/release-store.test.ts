@@ -109,7 +109,7 @@ describe('ReleaseStore', () => {
 
     const store = new ReleaseStore(dbPath);
     try {
-      expect(store.getSchemaVersion()).toBe(2);
+      expect(store.getSchemaVersion()).toBe(3);
       expect(store.getJournalMode().toLowerCase()).toBe('wal');
       expect(store.checkIntegrity()).toEqual({ ok: true, messages: ['ok'] });
 
@@ -124,7 +124,7 @@ describe('ReleaseStore', () => {
     // Reopening runs migrations idempotently and keeps data intact.
     const reopened = new ReleaseStore(dbPath);
     try {
-      expect(reopened.getSchemaVersion()).toBe(2);
+      expect(reopened.getSchemaVersion()).toBe(3);
       expect(reopened.getJournalMode().toLowerCase()).toBe('wal');
       expect(reopened.checkIntegrity()).toEqual({ ok: true, messages: ['ok'] });
     } finally {

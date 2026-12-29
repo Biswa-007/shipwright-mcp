@@ -26,11 +26,15 @@ export function registerHistoryTools(
     {
       title: 'Release History',
       description:
-        'List persisted release records from the local SQLite state store with optional filters for project, target, status, ISO date range, and bounded limit (1-200).',
+        'List persisted release records from the local SQLite state store with bounded pagination and optional filters for project, target, status, correlation_id, error_fingerprint, provider, failure_category, and ISO date range.',
       inputSchema: z.object({
         project_id: z.string().min(1).optional().describe('Optional registered project identifier filter.'),
         target: ExtendedReleaseTargetSchema.optional().describe('Optional target environment filter.'),
         status: PersistedReleaseStatusSchema.optional().describe('Optional persisted release status filter.'),
+        correlation_id: z.string().min(1).optional().describe('Optional correlation ID filter.'),
+        error_fingerprint: z.string().regex(/^[0-9a-f]{64}$/).optional().describe('Optional SHA-256 error fingerprint filter.'),
+        provider: z.string().min(1).optional().describe('Optional failure provider/integration filter (e.g., vercel, supabase, git, http, checks).'),
+        failure_category: z.string().min(1).optional().describe('Optional failure category / error code filter.'),
         since: z
           .string()
           .min(1)
@@ -41,21 +45,27 @@ export function registerHistoryTools(
           .min(1)
           .optional()
           .describe('Optional inclusive upper bound on startedAt (ISO-8601 timestamp or YYYY-MM-DD).'),
-        limit: z.number().int().min(1).max(200).optional().describe('Maximum releases to return (default 50, max 200).')
+        limit: z.number().int().min(1).max(200).optional().describe('Maximum releases to return (default 50, max 200).'),
+        offset: z.number().int().min(0).optional().describe('Pagination offset (default 0).')
       }),
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
-    async ({ project_id, target, status, since, until, limit }) =>
+    async ({ project_id, target, status, correlation_id, error_fingerprint, provider, failure_category, since, until, limit, offset }) =>
       runToolHandler('release_history', logger, async () => {
         const releases = historyService.getHistory({
           projectId: project_id,
           target,
           status,
+          correlationId: correlation_id,
+          errorFingerprint: error_fingerprint,
+          provider,
+          failureCategory: failure_category,
           since,
           until,
-          limit
+          limit,
+          offset
         });
-        return { count: releases.length, releases };
+        return { count: releases.length, offset: offset ?? 0, releases };
       })
   );
 
